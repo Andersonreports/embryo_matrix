@@ -163,29 +163,36 @@ function openMade(){
 function openViewBatch(b){
  const K=KIND[b.kind],d=document.createElement('dialog');d.className='vu-dialog fu-dialog bx-dlg bx-sheet-dlg';document.body.append(d);d.addEventListener('close',()=>d.remove());
  const n=(b.samples||[]).length,m=b.meta||{},k=b.kit||{};
- // Batch identification rows (per kind, same order as META in batches.py)
  const metaRows=b.kind==='wga'
   ?[['WGA Batch No',m.batchNo],['Processing Date',m.date],['Instrument Name',m.instrument],['Instrument ID',m.instrumentId]]
   :[['Run ID',m.batchNo],['Run Date',m.date],['Seq Type',m.seqType],['Seq Platform',m.instrument],['Instrument ID',m.instrumentId],['Operator',m.operator]];
- const kitRows=[['Process',k.process],['Kit / Reagent',k.name],['Manufacturer',k.manufacturer],['Lot No.',k.lot],['Expiry Date',k.expiry],['Qty Used',k.qty],['Prepared By',k.preparedBy],['Checked By',k.checkedBy]];
- const kv=(rows)=>rows.map(([l,v])=>`<div class="bsv-row"><span class="bsv-label">${esc(l)}</span><span class="bsv-val">${esc(v||'—')}</span></div>`).join('');
- // Sample columns per kind (same order as SAMPLE in batches.py)
+ const kitCols=['Process','Kit / Reagent','Manufacturer','Lot No.','Expiry Date','Qty Used','Prepared By','Checked By'];
+ const kitVals=[k.process||(b.kind==='wga'?'WGA':'SEQUENCING'),k.name,k.manufacturer,k.lot,k.expiry,k.qty,k.preparedBy,k.checkedBy];
  const wgaCols=[['#','sno'],['Biopsy Date','biopsy'],['Received Date','received'],['Sample Type','sampleType'],['Patient Name','patient'],['Embryo Tag','embryo'],['Barcode / Index','index'],['DNA Conc. (ng/µL)','dnaConc'],['Purified WGA Conc. (ng/µL)','purified']];
- const seqCols=[['#','sno'],['Received Date','received'],['Patient Name','patient'],['Embryo Tag','embryo'],['DNA Conc. (ng/µL)','dnaConc'],['Volume','volume'],['Pool No.','pool'],['INDEX ID','index'],['I7','i7'],['I5','i5']];
+ const seqCols=[['#','sno'],['Received Date','received'],['Patient Name','patient'],['Embryo Tag','embryo'],['DNA Conc. (ng/µL)','dnaConc'],['Volume','volume'],['Pool No.','pool'],['INDEX ID','index'],['I7','i7'],['I5','i5'],['Remarks','remarks']];
  const cols=b.kind==='wga'?wgaCols:seqCols;
- const sampleRows=(b.samples||[]).map((s,i)=>`<tr>${cols.map(([,k])=>`<td>${esc(k==='sno'?String(i+1):s[k]||'')}</td>`).join('')}</tr>`).join('');
+ const metaHtml=metaRows.map(([l,v])=>`<tr><td class="bsv-mlabel">${esc(l)}</td><td class="bsv-mval">${esc(v||'—')}</td></tr>`).join('');
+ const sampleRows=(b.samples||[]).map((s,i)=>`<tr>${cols.map(([,ck])=>`<td>${esc(ck==='sno'?String(i+1):s[ck]||'')}</td>`).join('')}</tr>`).join('');
  d.innerHTML=`<div class="vu-dhead"><h3>${esc(K.noun)} ${esc(m.batchNo||'')} · ${n} sample${n===1?'':'s'}</h3><button type="button" class="secondary compact" data-close>Close</button></div>
  <div class="vu-dbody bsv-body">
-  <div class="bsv-sections">
-   <section class="bsv-section"><h4 class="bsv-sh">Batch identification</h4><div class="bsv-grid">${kv(metaRows)}</div></section>
-   <section class="bsv-section"><h4 class="bsv-sh">Kit / reagent</h4><div class="bsv-grid">${kv(kitRows)}</div></section>
+  <div class="bsv-block">
+   <div class="bsv-sh">Batch Identification</div>
+   <table class="bsv-meta-tbl"><tbody>${metaHtml}</tbody></table>
   </div>
-  <section class="bsv-section bsv-samples"><h4 class="bsv-sh">Sample details <span class="bsv-count">${n}</span></h4>
-   <div class="bx-view-wrap"><table class="bx-view-table bsv-table">
+  <div class="bsv-block">
+   <div class="bsv-sh">Kit / Reagent Details</div>
+   <div class="bsv-scroll-x"><table class="bsv-kit-tbl">
+    <thead><tr>${kitCols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead>
+    <tbody><tr>${kitVals.map(v=>`<td>${esc(v||'—')}</td>`).join('')}</tr></tbody>
+   </table></div>
+  </div>
+  <div class="bsv-block">
+   <div class="bsv-sh">Sample Details <span class="bsv-count">${n}</span></div>
+   <div class="bsv-scroll-x"><table class="bx-view-table bsv-table">
     <thead><tr>${cols.map(([l])=>`<th>${esc(l)}</th>`).join('')}</tr></thead>
     <tbody>${sampleRows||`<tr><td colspan="${cols.length}" class="muted">No samples in this batch.</td></tr>`}</tbody>
    </table></div>
-  </section>
+  </div>
  </div>`;
  d.addEventListener('click',e=>{if(e.target===d||e.target.closest('[data-close]'))d.close()});
  d.showModal()}
