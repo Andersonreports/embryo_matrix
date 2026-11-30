@@ -159,12 +159,35 @@ function openMade(){
    fetch(`/api/batches/${encodeURIComponent(b.id)}`,{method:'DELETE'}).then(r=>{if(!r.ok)throw 0;toast('Batch deleted');return load()}).then(()=>{draw();render()}).catch(()=>toast('Could not delete'))});
  d.showModal()}
 
-// Read-only view of the samples inside one batch (patient / embryo / sample id / test / received).
+// Read-only view of a batch laid out exactly like the downloaded batch sheet:
+// Batch identification → Kit/reagent → Sample details (columns match the xlsx).
 function openViewBatch(b){
- const K=KIND[b.kind],d=document.createElement('dialog');d.className='vu-dialog fu-dialog bx-dlg';document.body.append(d);d.addEventListener('close',()=>d.remove());
- const n=(b.samples||[]).length;
- const rows=(b.samples||[]).map((s,i)=>`<tr><td>${i+1}</td><td>${esc(s.patient||'')}</td><td>${esc(s.embryo||'')}</td><td>${esc(s.sampleId||'')}</td><td>${esc(s.test||'')}</td><td>${esc(s.received||'')}</td></tr>`).join('');
- d.innerHTML=`<div class="vu-dhead"><h3>${esc(K.noun)} ${esc(b.meta.batchNo)} · ${n} sample${n===1?'':'s'}</h3><button type="button" class="secondary compact" data-close>Close</button></div><div class="vu-dbody"><div class="bx-view-wrap"><table class="bx-view-table"><thead><tr><th>#</th><th>Patient</th><th>Embryo</th><th>Sample ID</th><th>Test</th><th>Received</th></tr></thead><tbody>${rows||'<tr><td colspan="6" class="muted">No samples in this batch.</td></tr>'}</tbody></table></div></div>`;
+ const K=KIND[b.kind],d=document.createElement('dialog');d.className='vu-dialog fu-dialog bx-dlg bx-sheet-dlg';document.body.append(d);d.addEventListener('close',()=>d.remove());
+ const n=(b.samples||[]).length,m=b.meta||{},k=b.kit||{};
+ // Batch identification rows (per kind, same order as META in batches.py)
+ const metaRows=b.kind==='wga'
+  ?[['WGA Batch No',m.batchNo],['Processing Date',m.date],['Instrument Name',m.instrument],['Instrument ID',m.instrumentId]]
+  :[['Run ID',m.batchNo],['Run Date',m.date],['Seq Type',m.seqType],['Seq Platform',m.instrument],['Instrument ID',m.instrumentId],['Operator',m.operator]];
+ const kitRows=[['Process',k.process],['Kit / Reagent',k.name],['Manufacturer',k.manufacturer],['Lot No.',k.lot],['Expiry Date',k.expiry],['Qty Used',k.qty],['Prepared By',k.preparedBy],['Checked By',k.checkedBy]];
+ const kv=(rows)=>rows.map(([l,v])=>`<div class="bsv-row"><span class="bsv-label">${esc(l)}</span><span class="bsv-val">${esc(v||'—')}</span></div>`).join('');
+ // Sample columns per kind (same order as SAMPLE in batches.py)
+ const wgaCols=[['#','sno'],['Biopsy Date','biopsy'],['Received Date','received'],['Sample Type','sampleType'],['Patient Name','patient'],['Embryo Tag','embryo'],['Barcode / Index','index'],['DNA Conc. (ng/µL)','dnaConc'],['Purified WGA Conc. (ng/µL)','purified']];
+ const seqCols=[['#','sno'],['Received Date','received'],['Patient Name','patient'],['Embryo Tag','embryo'],['DNA Conc. (ng/µL)','dnaConc'],['Volume','volume'],['Pool No.','pool'],['INDEX ID','index'],['I7','i7'],['I5','i5']];
+ const cols=b.kind==='wga'?wgaCols:seqCols;
+ const sampleRows=(b.samples||[]).map((s,i)=>`<tr>${cols.map(([,k])=>`<td>${esc(k==='sno'?String(i+1):s[k]||'')}</td>`).join('')}</tr>`).join('');
+ d.innerHTML=`<div class="vu-dhead"><h3>${esc(K.noun)} ${esc(m.batchNo||'')} · ${n} sample${n===1?'':'s'}</h3><button type="button" class="secondary compact" data-close>Close</button></div>
+ <div class="vu-dbody bsv-body">
+  <div class="bsv-sections">
+   <section class="bsv-section"><h4 class="bsv-sh">Batch identification</h4><div class="bsv-grid">${kv(metaRows)}</div></section>
+   <section class="bsv-section"><h4 class="bsv-sh">Kit / reagent</h4><div class="bsv-grid">${kv(kitRows)}</div></section>
+  </div>
+  <section class="bsv-section bsv-samples"><h4 class="bsv-sh">Sample details <span class="bsv-count">${n}</span></h4>
+   <div class="bx-view-wrap"><table class="bx-view-table bsv-table">
+    <thead><tr>${cols.map(([l])=>`<th>${esc(l)}</th>`).join('')}</tr></thead>
+    <tbody>${sampleRows||`<tr><td colspan="${cols.length}" class="muted">No samples in this batch.</td></tr>`}</tbody>
+   </table></div>
+  </section>
+ </div>`;
  d.addEventListener('click',e=>{if(e.target===d||e.target.closest('[data-close]'))d.close()});
  d.showModal()}
 
