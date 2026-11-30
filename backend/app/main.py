@@ -635,10 +635,7 @@ def get_store(key: str, db: Session = Depends(get_db)):
             return {"value": _it_batches_cached("wga")}
         if key == "embryomatrix-sequencing-runs" and integration_client.configured():
             return {"value": _it_batches_cached("seq")}
-        # No IT replacement yet for this key — serve the last cached kv_store value
-        # so the registry stays populated while the sheet sync is off.
-        row = db.get(KVStore, key)
-        return {"value": row.value if row else []}
+        return {"value": []}
     row = db.get(KVStore, key)
     return {"value": row.value if row else None}
 
