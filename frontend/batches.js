@@ -43,13 +43,11 @@ async function load(){
   (typeof seqRunsCache!=='undefined'&&seqRunsCache?.length)?seqRunsCache:kvGet('embryomatrix-sequencing-runs')]);
  list=Array.isArray(mine)?mine:[];sheetWga=w||[];sheetSeq=s||[]}
 
-// Where each embryo already sits: {key -> label} for sheet batches and the batches made here.
-// An embryo is "placed" once it's in a batch of this kind (sheet batches + batches here, incl. imported ones).
-// Recompute the key the same way pending() does (via key()/cleanId) so both sides normalise tags identically -
-// otherwise a batched embryo whose stored key differs (e.g. imported, or a _L1_R1 suffix) stays in the list.
+// Where each embryo already sits: {key -> label} from IT's DB only (sheetWga/sheetSeq).
+// IT's DB is the single source of truth; local batches.json is only used for the write path.
 function placed(k){const m=new Map,add=(arr,lab)=>arr.forEach(b=>(b.samples||[]).forEach(x=>{const kk=(x.patient||x.embryo)?key(x.patient,x.embryo):x.key;if(kk&&!m.has(kk))m.set(kk,lab(b))}));
- if(k==='wga'){add(sheetWga,b=>`WGA batch ${b.runId}`);add(list.filter(b=>b.kind==='wga'),b=>`WGA batch ${b.meta.batchNo} (here)`)}
- else{add(sheetSeq,b=>`Run ${b.runId}`);add(list.filter(b=>b.kind==='seq'),b=>`Run ${b.meta.batchNo} (here)`)}
+ if(k==='wga')add(sheetWga,b=>`WGA batch ${b.runId}`);
+ else add(sheetSeq,b=>`Run ${b.runId}`);
  return m}
 
 // One row per embryo still waiting for this step, in the same order they appear in the Google Sheet.
@@ -91,8 +89,7 @@ function render(){
  const keys=new Set(all.map(r=>r.key));picked.forEach(k=>{if(!keys.has(k))picked.delete(k)});
  const sel=all.filter(r=>picked.has(r.key)),selPatients=new Set(sel.map(r=>r.patient)).size,noWga=kind==='seq'?sel.filter(r=>!r.wga).length:0,
   selTests=Object.entries(sel.reduce((m,r)=>(m[r.test||'No test']=(m[r.test||'No test']||0)+1,m),{})).map(([t,n])=>`${t}: ${n}`).join(' · '),
-  made=list.filter(b=>b.kind===kind).length,
-  // IT's total batch count (sheetWga/sheetSeq come from IT when SHEET_ENABLED=false)
+  // IT's DB is the single source of truth for batch counts
   itTotal=(kind==='wga'?sheetWga:sheetSeq).length,
   // only count "already batched" when there are pending embryos to compare against
   inBatch=all.length?placed(kind).size:0;
@@ -122,7 +119,7 @@ function render(){
    ${custom?`<span class="bx-range"><input type="date" data-flt="from" value="${esc(flt.from)}" aria-label="Received from"${flt.to?` max="${esc(flt.to)}"`:''}><span>to</span><input type="date" data-flt="to" value="${esc(flt.to)}" aria-label="Received to"${flt.from?` min="${esc(flt.from)}"`:''}></span>`:''}
    ${defs.map(([k,l])=>{const o=optsOf(k);return `<select class="bx-pill${flt[k]?' on':''}" data-flt="${k}" aria-label="${l}"${o.length?'':' disabled title="Not filled in the sheet for these embryos yet"'}><option value="">${l}: ${o.length?'All':'No data'}</option>${o.map(v=>`<option value="${esc(v)}"${flt[k]===v?' selected':''}>${flt[k]===v?`${esc(l)}: `:''}${esc(v)}</option>`).join('')}</select>`}).join('')}
    ${nFlt?'<button type="button" class="text-button bx-fclear" id="bxFltClear">Clear all</button>':''}</div>
-  <div class="bx-bar"><div><strong>${all.length}</strong> embryos waiting for ${kind==='wga'?'WGA':'sequencing'}${rows.length!==all.length?` · ${rows.length} shown`:''}${inBatch?` <span class="muted bx-in-batch" title="${inBatch} embryo${inBatch===1?'':'s'} already in ${kind==='wga'?'WGA batches':'sequencing runs'}">· ${inBatch} already batched</span>`:''}<button type="button" class="text-button bx-made-btn" id="bxMade">${KIND[kind].plural} (${itTotal>made?`${itTotal} in DB`:made})</button></div>
+  <div class="bx-bar"><div><strong>${all.length}</strong> embryos waiting for ${kind==='wga'?'WGA':'sequencing'}${rows.length!==all.length?` · ${rows.length} shown`:''}${inBatch?` <span class="muted bx-in-batch" title="${inBatch} embryo${inBatch===1?'':'s'} already in ${kind==='wga'?'WGA batches':'sequencing runs'}">· ${inBatch} already batched</span>`:''}<button type="button" class="text-button bx-made-btn" id="bxMade">${KIND[kind].plural} (${itTotal})</button></div>
    <div class="bx-bar-act"><span class="bx-count" title="${esc(selTests)}">${picked.size} selected${picked.size?` <small>· ${selPatients} patient${selPatients>1?'s':''}</small>`:''}</span>${noWga?`<span class="bx-warn" title="These embryos have no WGA date yet">${noWga} without WGA</span>`:''}<button type="button" class="secondary compact bx-up" id="bxUpload" title="Upload a batch file you downloaded here, after filling in the results at the bench">⇪ Upload results</button><input type="file" id="bxUploadFile" accept=".xlsx" hidden><button type="button" class="secondary compact" id="bxClear"${picked.size?'':' disabled'}>Clear</button><button type="button" class="primary" id="bxMake"${picked.size?'':' disabled'}>Create ${kind==='wga'?'WGA batch':'sequencing run'}</button></div></div>
   <div class="bx-table-wrap" id="bxTable">${groups.length?`<table class="prep-table bx-table bx-t-${kind}"><thead><tr><th class="bx-ck"><input type="checkbox" id="bxAll" aria-label="Select all shown"${rows.length&&rows.every(r=>picked.has(r.key))?' checked':''}></th>${cols.map(c=>`<th>${c[0]}</th>`).join('')}</tr></thead><tbody>${groups.map(g=>{const on=g.rows.every(r=>picked.has(r.key));return g.rows.map((r,i)=>`<tr class="${picked.has(r.key)?'on':''}${i===0?' bx-first':''}" data-key="${esc(r.key)}"><td class="bx-ck"><input type="checkbox"${picked.has(r.key)?' checked':''} aria-label="Select ${esc(r.patient)} ${esc(r.embryo)}"></td>${cols.map(c=>c[1]!=='patient'?c[1](r):i===0?`<td class="strong bx-pat" rowspan="${g.rows.length}"><div class="bx-pat-in"><label><input type="checkbox" class="bx-pck" data-patient="${esc(g.patient)}"${on?' checked':''}> ${esc(g.patient)}</label><small>${g.rows.length} embryo${g.rows.length>1?'s':''}</small></div></td>`:'').join('')}</tr>`).join('')}).join('')}</tbody></table>`:`<div class="chart-empty">No embryos waiting for ${kind==='wga'?'WGA':'sequencing'}${needle||nFlt?' match these filters':''}.</div>`}</div>
  </div>`;
@@ -133,43 +130,32 @@ function render(){
  if(bxLink){if(_bxSheetUrl){bxLink.href=_bxSheetUrl;bxLink.style.display=''}else{bxLink.style.display='none';
   if(!_bxSheetUrlFetching){_bxSheetUrlFetching=true;fetch('/api/edits-sheet').then(r=>r.ok?r.json():{}).then(d=>{if(d.url){_bxSheetUrl=d.url;const l=$('#bxSheetLink');if(l){l.href=d.url;l.style.display=''}}}).catch(()=>{})}}}}
 
-function nextNo(k){const nums=[...(k==='wga'?sheetWga:sheetSeq).map(b=>b.runId),...list.filter(b=>b.kind===k).map(b=>b.meta.batchNo)].map(v=>/^\d+$/.test(String(v||'').trim())?+v:0);return String(Math.max(0,...nums)+1)}
+function nextNo(k){const nums=(k==='wga'?sheetWga:sheetSeq).map(b=>b.runId).map(v=>/^\d+$/.test(String(v||'').trim())?+v:0);return String(Math.max(0,...nums)+1)}
 // The kit, instrument and the people preparing/checking barely change from one batch to the next,
 // so a new batch opens on whatever was entered last time instead of an empty form. Kept per kind,
 // because a WGA batch and a sequencing run use different kits and instruments.
 const BX_LAST='em-batch-last';
 function lastEntry(k){try{return (JSON.parse(localStorage.getItem(BX_LAST)||'{}')||{})[k]||{}}catch{return{}}}
 function rememberEntry(k,vals){try{const all=JSON.parse(localStorage.getItem(BX_LAST)||'{}')||{};all[k]={...all[k],...vals};localStorage.setItem(BX_LAST,JSON.stringify(all))}catch{}}
-function lastKit(k){const mine=list.filter(b=>b.kind===k&&b.kit?.name).pop();if(mine)return mine.kit;const s=[...(k==='wga'?sheetWga:sheetSeq)].reverse().find(b=>b.kit?.name);return s?.kit||{}}
+function lastKit(k){const s=[...(k==='wga'?sheetWga:sheetSeq)].reverse().find(b=>b.kit?.name);return s?.kit||{}}
 // Every distinct kit used before for this batch kind, with its most recently seen manufacturer/lot/expiry -
 // backs the Kit field's dropdown and the manufacturer/lot auto-fill when a kit is picked from it.
 function kitCatalog(k){const by=new Map,add=kit=>{const name=kit?.name?.trim();if(!name)return;const row=by.get(name.toUpperCase())||{name,manufacturer:'',lot:'',expiry:'',count:0};
   row.count++;row.name=name;row.manufacturer=kit.manufacturer||row.manufacturer;row.lot=kit.lot||row.lot;row.expiry=kit.expiry||row.expiry;by.set(name.toUpperCase(),row)};
- (k==='wga'?sheetWga:sheetSeq).forEach(b=>add(b.kit));list.filter(b=>b.kind===k).forEach(b=>add(b.kit));
+ (k==='wga'?sheetWga:sheetSeq).forEach(b=>add(b.kit));
  return [...by.values()].sort((a,b)=>b.count-a.count||a.name.localeCompare(b.name))}
 
-// All batches of this kind: local ones (made here, with full actions) + IT's DB batches (read-only).
+// All batches of this kind from IT's DB (the single source of truth).
 function openMade(){
  const K=KIND[kind],d=document.createElement('dialog');d.className='vu-dialog fu-dialog bx-dlg';document.body.append(d);d.addEventListener('close',()=>d.remove());
- const itBatches=kind==='wga'?sheetWga:sheetSeq; // from IT's DB via the store
+ const itBatches=kind==='wga'?sheetWga:sheetSeq;
  const draw=()=>{
-  const mine=list.filter(b=>b.kind===kind).slice().reverse();
-  const localIds=new Set(mine.map(b=>String(b.meta?.batchNo||b.id)));
-  // IT batches not already represented as local ones
-  const itOnly=itBatches.filter(b=>!localIds.has(String(b.runId)));
-  const localHtml=mine.length?mine.map(b=>`<div class="bx-card"><div><strong>${esc(K.noun)} ${esc(b.meta.batchNo)}</strong><small>${esc(b.meta.date||'')} · ${b.samples.length} sample${b.samples.length>1?'s':''} · ${esc(b.createdBy)} · ${esc(b.createdAt)}${b.samplesEditedAt?` · edited ${esc(b.samplesEditedAt)}`:''}</small></div>${b.resultsAt?`<span class="bx-res">Results in · ${esc(b.resultsAt)} · ${esc(b.resultsBy||'')}</span>`:''}<span class="bx-sent ${b.imported||(b.sent&&b.layout==='block')?'ok':''}" title="${esc(b.imported?'Historical batch imported from the WGA record sheet - kept here only':b.error||'')}">${b.imported?'Imported':b.sent&&b.layout==='block'?'In edits sheet':b.error?'Not in edits sheet yet':'Sending to edits sheet…'}</span><button type="button" class="text-button bx-view" data-id="${esc(b.id)}" title="See the samples in this batch">View</button><button type="button" class="text-button bx-add" data-id="${esc(b.id)}" title="Add a sample that was missed">＋ Add sample</button><a class="secondary compact" href="/api/batches/${encodeURIComponent(b.id)}/xlsx" download>Download</a><button type="button" class="text-button bx-del" data-id="${esc(b.id)}">Delete</button></div>`).join(''):'';
-  const itHtml=itOnly.map(b=>`<div class="bx-card bx-card-it"><div><strong>${esc(K.noun)} ${esc(b.runId)}</strong><small>${b.samples.length} sample${b.samples.length>1?'s':''}</small></div><span class="bx-sent ok">In IT's database</span><button type="button" class="text-button bx-view-it" data-rid="${esc(b.runId)}" title="See the samples in this batch">View</button></div>`).join('');
-  const empty=!mine.length&&!itOnly.length;
-  d.innerHTML=`<div class="vu-dhead"><h3>${K.plural} <span class="bx-dlg-counts">${mine.length} local · ${itBatches.length} in DB</span></h3><button type="button" class="secondary compact" data-close>Close</button></div><div class="vu-dbody"><div class="bx-made">${empty?`<p class="muted">None yet.</p>`:localHtml+itHtml}</div></div>`};
+  const rows=itBatches.map(b=>`<div class="bx-card"><div><strong>${esc(K.noun)} ${esc(b.runId)}</strong><small>${b.samples.length} sample${b.samples.length>1?'s':''}</small></div><span class="bx-sent ok">In database</span><button type="button" class="text-button bx-view-it" data-rid="${esc(String(b.runId))}" title="View samples">View</button></div>`).join('');
+  d.innerHTML=`<div class="vu-dhead"><h3>${K.plural} <span class="bx-dlg-counts">${itBatches.length} in database</span></h3><button type="button" class="secondary compact" data-close>Close</button></div><div class="vu-dbody"><div class="bx-made">${rows||'<p class="muted">No batches in the database yet.</p>'}</div></div>`};
  draw();
- d.addEventListener('click',e=>{if(e.target===d||e.target.closest('[data-close]')){d.close();return}
-  const view=e.target.closest('.bx-view');if(view){const b=list.find(x=>x.id===view.dataset.id);if(b)openViewBatch(b);return}
-  const viewIt=e.target.closest('.bx-view-it');if(viewIt){const b=itBatches.find(x=>String(x.runId)===viewIt.dataset.rid);if(b)openViewBatch({kind,meta:{batchNo:b.runId},kit:b.kit||{},samples:b.samples||[]});return}
-  const add=e.target.closest('.bx-add');if(add){const b=list.find(x=>x.id===add.dataset.id);if(b)openAddSample(b,draw);return}
-  const del=e.target.closest('.bx-del');if(!del)return;const b=list.find(x=>x.id===del.dataset.id);
-  const msg=b&&b.imported?`Remove imported ${KIND[b.kind].noun} ${b.meta.batchNo} from this list? It stays in the WGA record sheet and can be re-imported anytime.`:`Delete ${KIND[b.kind].noun} ${b?b.meta.batchNo:''}? Its embryos go back to the pending list and its rows leave the edits sheet. The live batch sheet is not touched.`;
-  if(b&&confirm(msg))
-   fetch(`/api/batches/${encodeURIComponent(b.id)}`,{method:'DELETE'}).then(r=>{if(!r.ok)throw 0;toast('Batch deleted');return load()}).then(()=>{draw();render()}).catch(()=>toast('Could not delete'))});
+ d.addEventListener('click',e=>{
+  if(e.target===d||e.target.closest('[data-close]')){d.close();return}
+  const viewIt=e.target.closest('.bx-view-it');if(viewIt){const b=itBatches.find(x=>String(x.runId)===viewIt.dataset.rid);if(b)openViewBatch({kind,meta:{batchNo:b.runId},kit:b.kit||{},samples:b.samples||[]});}});
  d.showModal()}
 
 // Read-only view of a batch laid out exactly like the downloaded batch sheet:
