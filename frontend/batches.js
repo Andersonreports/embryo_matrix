@@ -44,7 +44,10 @@ async function load(){
  list=Array.isArray(mine)?mine:[];sheetWga=w||[];sheetSeq=s||[]}
 
 // Where each embryo already sits: {key -> label} for sheet batches and the batches made here.
-function placed(k){const m=new Map,add=(arr,lab)=>arr.forEach(b=>(b.samples||[]).forEach(x=>{const kk=x.key||key(x.patient,x.embryo);if(kk&&!m.has(kk))m.set(kk,lab(b))}));
+// An embryo is "placed" once it's in a batch of this kind (sheet batches + batches here, incl. imported ones).
+// Recompute the key the same way pending() does (via key()/cleanId) so both sides normalise tags identically -
+// otherwise a batched embryo whose stored key differs (e.g. imported, or a _L1_R1 suffix) stays in the list.
+function placed(k){const m=new Map,add=(arr,lab)=>arr.forEach(b=>(b.samples||[]).forEach(x=>{const kk=(x.patient||x.embryo)?key(x.patient,x.embryo):x.key;if(kk&&!m.has(kk))m.set(kk,lab(b))}));
  if(k==='wga'){add(sheetWga,b=>`WGA batch ${b.runId}`);add(list.filter(b=>b.kind==='wga'),b=>`WGA batch ${b.meta.batchNo} (here)`)}
  else{add(sheetSeq,b=>`Run ${b.runId}`);add(list.filter(b=>b.kind==='seq'),b=>`Run ${b.meta.batchNo} (here)`)}
  return m}
@@ -145,12 +148,82 @@ function kitCatalog(k){const by=new Map,add=kit=>{const name=kit?.name?.trim();i
 function openMade(){
  const K=KIND[kind],d=document.createElement('dialog');d.className='vu-dialog fu-dialog bx-dlg';document.body.append(d);d.addEventListener('close',()=>d.remove());
  const draw=()=>{const mine=list.filter(b=>b.kind===kind).slice().reverse();
-  d.innerHTML=`<div class="vu-dhead"><h3>${K.plural} made here</h3><button type="button" class="secondary compact" data-close>Close</button></div><div class="vu-dbody"><div class="bx-made">${mine.length?mine.map(b=>`<div class="bx-card"><div><strong>${esc(K.noun)} ${esc(b.meta.batchNo)}</strong><small>${esc(b.meta.date||'')} · ${b.samples.length} sample${b.samples.length>1?'s':''} · ${esc(b.createdBy)} · ${esc(b.createdAt)}</small></div>${b.resultsAt?`<span class="bx-res">Results in · ${esc(b.resultsAt)} · ${esc(b.resultsBy||'')}</span>`:''}<span class="bx-sent ${b.sent&&b.layout==='block'?'ok':''}" title="${esc(b.error||'')}">${b.sent&&b.layout==='block'?'In edits sheet':b.error?'Not in edits sheet yet':'Sending to edits sheet…'}</span><a class="secondary compact" href="/api/batches/${encodeURIComponent(b.id)}/xlsx" download>Download</a><button type="button" class="text-button bx-del" data-id="${esc(b.id)}">Delete</button></div>`).join(''):`<p class="muted">None yet - pick embryos and create one.</p>`}</div></div>`};
+  d.innerHTML=`<div class="vu-dhead"><h3>${K.plural} made here</h3><button type="button" class="secondary compact" data-close>Close</button></div><div class="vu-dbody"><div class="bx-made">${mine.length?mine.map(b=>`<div class="bx-card"><div><strong>${esc(K.noun)} ${esc(b.meta.batchNo)}</strong><small>${esc(b.meta.date||'')} · ${b.samples.length} sample${b.samples.length>1?'s':''} · ${esc(b.createdBy)} · ${esc(b.createdAt)}${b.samplesEditedAt?` · edited ${esc(b.samplesEditedAt)}`:''}</small></div>${b.resultsAt?`<span class="bx-res">Results in · ${esc(b.resultsAt)} · ${esc(b.resultsBy||'')}</span>`:''}<span class="bx-sent ${b.imported||(b.sent&&b.layout==='block')?'ok':''}" title="${esc(b.imported?'Historical batch imported from the WGA record sheet - kept here only':b.error||'')}">${b.imported?'Imported':b.sent&&b.layout==='block'?'In edits sheet':b.error?'Not in edits sheet yet':'Sending to edits sheet…'}</span><button type="button" class="text-button bx-view" data-id="${esc(b.id)}" title="See the samples in this batch">View</button><button type="button" class="text-button bx-add" data-id="${esc(b.id)}" title="Add a sample that was missed">＋ Add sample</button><a class="secondary compact" href="/api/batches/${encodeURIComponent(b.id)}/xlsx" download>Download</a><button type="button" class="text-button bx-del" data-id="${esc(b.id)}">Delete</button></div>`).join(''):`<p class="muted">None yet - pick embryos and create one.</p>`}</div></div>`};
  draw();
  d.addEventListener('click',e=>{if(e.target===d||e.target.closest('[data-close]')){d.close();return}
+  const view=e.target.closest('.bx-view');if(view){const b=list.find(x=>x.id===view.dataset.id);if(b)openViewBatch(b);return}
+  const add=e.target.closest('.bx-add');if(add){const b=list.find(x=>x.id===add.dataset.id);if(b)openAddSample(b,draw);return}
   const del=e.target.closest('.bx-del');if(!del)return;const b=list.find(x=>x.id===del.dataset.id);
-  if(b&&confirm(`Delete ${KIND[b.kind].noun} ${b.meta.batchNo}? Its embryos go back to the pending list and its rows leave the edits sheet. The live batch sheet is not touched.`))
+  const msg=b&&b.imported?`Remove imported ${KIND[b.kind].noun} ${b.meta.batchNo} from this list? It stays in the WGA record sheet and can be re-imported anytime.`:`Delete ${KIND[b.kind].noun} ${b?b.meta.batchNo:''}? Its embryos go back to the pending list and its rows leave the edits sheet. The live batch sheet is not touched.`;
+  if(b&&confirm(msg))
    fetch(`/api/batches/${encodeURIComponent(b.id)}`,{method:'DELETE'}).then(r=>{if(!r.ok)throw 0;toast('Batch deleted');return load()}).then(()=>{draw();render()}).catch(()=>toast('Could not delete'))});
+ d.showModal()}
+
+// Read-only view of the samples inside one batch (patient / embryo / sample id / test / received).
+function openViewBatch(b){
+ const K=KIND[b.kind],d=document.createElement('dialog');d.className='vu-dialog fu-dialog bx-dlg';document.body.append(d);d.addEventListener('close',()=>d.remove());
+ const n=(b.samples||[]).length;
+ const rows=(b.samples||[]).map((s,i)=>`<tr><td>${i+1}</td><td>${esc(s.patient||'')}</td><td>${esc(s.embryo||'')}</td><td>${esc(s.sampleId||'')}</td><td>${esc(s.test||'')}</td><td>${esc(s.received||'')}</td></tr>`).join('');
+ d.innerHTML=`<div class="vu-dhead"><h3>${esc(K.noun)} ${esc(b.meta.batchNo)} · ${n} sample${n===1?'':'s'}</h3><button type="button" class="secondary compact" data-close>Close</button></div><div class="vu-dbody"><div class="bx-view-wrap"><table class="bx-view-table"><thead><tr><th>#</th><th>Patient</th><th>Embryo</th><th>Sample ID</th><th>Test</th><th>Received</th></tr></thead><tbody>${rows||'<tr><td colspan="6" class="muted">No samples in this batch.</td></tr>'}</tbody></table></div></div>`;
+ d.addEventListener('click',e=>{if(e.target===d||e.target.closest('[data-close]'))d.close()});
+ d.showModal()}
+
+// Fields shown when adding a sample that was missed from a batch, per kind (match the batch block's columns).
+// Dates are text so a value pulled from the registry (dd-mm-yyyy, or a two-day span) passes through unchanged.
+const ADD_FIELDS={
+ wga:[['patient','Patient name','text'],['embryo','Embryo tag','text'],['biopsy','Biopsy date','text'],['received','Received date','text'],['sampleType','Sample type','text'],['index','Barcode / Index','text'],['dnaConc','DNA conc. (ng/µL)','text'],['purified','Purified WGA conc. (ng/µL)','text']],
+ seq:[['patient','Patient name','text'],['embryo','Embryo tag','text'],['received','Received date','text'],['dnaConc','DNA conc. (ng/µL)','text'],['volume','Volume','text'],['pool','Pool number','text'],['index','Index ID','text'],['i7','I7','text'],['i5','I5','text'],['remarks','Remarks','text']]};
+
+// Candidate embryos from the patient registry for the Add-sample picker (the same source as the batch page,
+// but unfiltered - any embryo can be added, including ones already processed). Returns up to 40 matches.
+function registrySampleCandidates(q){
+ const needle=(q||'').toLowerCase().trim();if(needle.length<2)return[];
+ const out=[];
+ for(const e of allEmbryos()){
+  if(e._stale)continue;
+  const patient=e._case?.patient||field(e,['patient name']);if(!patient||SKIP_PATIENT.test(patient))continue;
+  const sid=field(e,['sample id']);
+  const units=embryoRowsOf(e),names=units.map(u=>field(u,['embryo id','sample name','embryo name','embryo'])||sid),dup=new Set(names).size<names.length;
+  for(let i=0;i<units.length;i++){const tag=dup?`${names[i]||'E'}#${i+1}`:names[i]||'';if(!tag)continue;
+   if(![patient,tag,sid,field(e,['test name'])].join(' ').toLowerCase().includes(needle))continue;
+   out.push({patient,embryo:tag,sampleId:sid,test:canonicalTestName(field(e,['test name']))||e._case?.test||'',
+    received:field(e,['date sample received']),biopsy:field(e,['date of biopsy']),
+    dnaConc:ownDnaValue(field(e,['dna conc unpurified','wga conc unpurified','wga conc']),names[i])||'',
+    purified:String((e._embryoResults||{})[cleanId(names[i])]?.['wga conc']||'').trim()||'',
+    editSid:editSampleId(e),editTag:editEmbryoTag(names[i]),key:key(patient,tag)});
+   if(out.length>=40)return out}}
+ return out}
+
+// Add one missed sample to an existing batch - pick it from the registry (pre-fills, then editable) or type it.
+// It is appended (S. No. renumbered) and the batch re-saved; registry picks carry their edit links for results.
+function openAddSample(b,onDone){
+ const K=KIND[b.kind],d=document.createElement('dialog');d.className='vu-dialog fu-dialog bx-dlg';document.body.append(d);d.addEventListener('close',()=>d.remove());
+ const F=ADD_FIELDS[b.kind]||ADD_FIELDS.wga;let pick=null;
+ d.innerHTML=`<div class="vu-dhead"><h3>Add sample to ${esc(K.noun)} ${esc(b.meta.batchNo)}</h3><button type="button" class="secondary compact" data-close>Close</button></div>
+  <div class="vu-dbody"><p class="fu-note" style="margin-top:0">Find it in the patient registry (it fills the fields below, editable), or type it in. It becomes sample #${(b.samples?.length||0)+1}. ${b.imported?'This imported batch is updated here only (not the live record sheet).':'The batch block is re-sent to the edits sheet.'}</p>
+  <div class="search-wrap bx-search bx-as-search"><span>⌕</span><input id="asSearch" placeholder="Find patient, embryo or sample ID in the registry…" autocomplete="off"><div id="asResults" class="bx-pick-list" hidden></div></div>
+  <div class="fu-grid">${F.map(([k,lab,t])=>`<label class="fu-f"><span>${esc(lab)}</span><input data-k="${esc(k)}" type="${t}" autocomplete="off"></label>`).join('')}</div>
+  <div class="fu-actions"><button type="button" class="primary" id="asGo">Add sample</button></div><p class="fu-note" id="asErr" role="alert" style="color:#b3261e;font-weight:600;margin:12px 0 0"></p></div>`;
+ const setF=(k,v)=>{const i=d.querySelector(`input[data-k="${k}"]`);if(i)i.value=v||''};
+ const res=d.querySelector('#asResults'),search=d.querySelector('#asSearch');
+ const fill=c=>{pick={editSid:c.editSid,editTag:c.editTag,key:c.key,test:c.test,sampleId:c.sampleId};
+  ['patient','embryo','biopsy','received','dnaConc','purified'].forEach(k=>setF(k,c[k]));
+  if(b.kind==='wga'&&!d.querySelector('input[data-k="sampleType"]').value)setF('sampleType',sampleType);
+  res.hidden=true;search.value=`${c.patient} · ${c.embryo}`};
+ search.addEventListener('input',()=>{pick=null;const cs=registrySampleCandidates(search.value);res._cs=cs;
+  if(!cs.length){res.hidden=true;res.innerHTML='';return}
+  res.innerHTML=cs.map((c,i)=>`<button type="button" class="bx-pick" data-i="${i}"><strong>${esc(c.patient)}</strong> · <span class="mono">${esc(c.embryo)}</span><small>${esc(c.sampleId||'')}${c.test?' · '+esc(c.test):''}${c.received?' · received '+esc(c.received):''}${c.dnaConc?' · DNA '+esc(c.dnaConc):''}</small></button>`).join('');res.hidden=false});
+ res.addEventListener('click',e=>{const btn=e.target.closest('.bx-pick');if(btn&&res._cs)fill(res._cs[+btn.dataset.i])});
+ d.addEventListener('click',e=>{if(e.target===d||e.target.closest('[data-close]')){d.close();return}if(!e.target.closest('.bx-as-search'))res.hidden=true});
+ d.querySelector('#asGo').addEventListener('click',async()=>{
+  const err=d.querySelector('#asErr');err.textContent='';
+  const s={};d.querySelectorAll('input[data-k]').forEach(i=>{const v=i.value.trim();if(v)s[i.dataset.k]=v});
+  if(!s.patient&&!s.embryo){err.textContent='Enter at least a patient name or an embryo tag';return}
+  if(pick){['editSid','editTag','key','test','sampleId'].forEach(k=>{if(pick[k])s[k]=pick[k]})}
+  try{const r=await fetch(`/api/batches/${encodeURIComponent(b.id)}/samples`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sample:s})});
+   if(!r.ok){const j=await r.json().catch(()=>({}));throw new Error(j.detail||'Could not add the sample')}
+   toast(`Sample added to ${K.noun} ${b.meta.batchNo}`);d.close();await load();if(onDone)onDone();render()}
+  catch(ex){err.textContent=ex.message||'Could not add the sample'}});
  d.showModal()}
 
 function openCreate(){

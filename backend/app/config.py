@@ -55,6 +55,11 @@ class Settings(BaseSettings):
     #   TEAM_DB_URL=mysql+pymysql://user:pass@host:3306/team
     clients_db_url: str = ""
     team_db_url: str = ""
+    # Google Sheet master switch. SHEET_ENABLED=false fully cuts the sheet: no background/manual sync,
+    # and the sheet-fed registry/batch stores read as EMPTY (the stored rows are kept, not deleted, so
+    # flipping this back to true + restart restores everything). Use when the app should run on the API
+    # only. Default true = current behaviour.
+    sheet_enabled: bool = True
     # Convenience alternative to writing TEAM_DB_URL by hand: give the MySQL parts separately and the
     # URL is assembled for you (user/password are URL-escaped, so special characters are safe). Used
     # only when TEAM_DB_URL is left blank. The same can be done for the client (PostgreSQL) side via

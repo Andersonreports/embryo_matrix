@@ -231,8 +231,11 @@ def _dt(v) -> str:
 # ===========================================================================
 
 def get_genetics_file_viewer(file: str):
-    """Fetch a genetics file (e.g. a report PDF) by its storage path. Returns (bytes, content_type)."""
-    return _request("POST", "/report/get_genetics_file_viewer", params={"file": file}, expect_json=False)
+    """Fetch a genetics file (e.g. a report PDF) by its storage path. Returns (bytes, content_type).
+    NOTE: the Postman collection shows this as POST, but the live service only answers on GET
+    (POST -> 404 "Cannot POST"); it is sent as GET here. Access is permission-gated server-side:
+    the GENETICS_USER service token currently gets 400 "User cannot access this api" - pending IT."""
+    return _request("GET", "/report/get_genetics_file_viewer", params={"file": file}, expect_json=False)
 
 
 # ===========================================================================
@@ -289,10 +292,10 @@ def get_embryo_matrix_users_list(timeout: int | None = None) -> dict:
 
 
 def get_embryologist_data(username: str = "", email: str = "", client_name: str = "") -> dict:
-    # IT's collection sends this as a GET carrying a JSON body (disableBodyPruning). urllib lets us
-    # attach a body to a GET, which matches the collection exactly.
+    # The Postman collection shows this as GET (with a JSON body), but the live service only answers
+    # on POST (GET -> 404 "Cannot GET"); verified against the server, it is sent as POST here.
     body = {"username": _s(username), "email": _s(email), "client_name": _s(client_name)}
-    return _request("GET", "/genetics/get_embryologist_data", json_body=body)
+    return _request("POST", "/genetics/get_embryologist_data", json_body=body)
 
 
 # ===========================================================================

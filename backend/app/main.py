@@ -225,6 +225,13 @@ def service_worker():
 def login_page():
     return FileResponse(STATIC / "login.html")
 
+@app.get("/m")
+@app.get("/m/{path:path}")
+def mobile_app(path: str = ""):
+    """The phone app (slim mobile UI). Its own SPA under frontend/m/, served here and
+    wrapped by Capacitor for the app stores. All deep links fall back to its shell."""
+    return FileResponse(STATIC / "m" / "index.html")
+
 def _mask_email(addr: str) -> str:
     """j***@andersondiagnostics.in - enough to recognise the inbox, not enough to reveal it."""
     addr = (addr or "").strip()
@@ -386,6 +393,13 @@ def logout():
 def otp_page():
     return FileResponse(STATIC / "otp.html")
 
+@app.get("/integration")
+def integration_console(request: Request):
+    """Admin-only API console: calls ONLY IT's API, endpoint by endpoint, showing live results/errors.
+    No Google Sheet, no CSV. The per-endpoint calls are themselves admin/lab gated."""
+    _require_user_admin(request)
+    return FileResponse(STATIC / "integration-test.html")
+
 @app.get("/")
 def home():
     return FileResponse(STATIC / "index.html")
@@ -477,8 +491,110 @@ def dashboard(db: Session = Depends(get_db)):
 
 # --- Frontend persistence: replaces the EmbryoMatrix UI's localStorage with real server storage ---
 
+# Registry/batch stores that are fed by the Google Sheet. When SHEET_ENABLED=false these read as
+# empty so the screens run on the API only - the stored rows are kept, so re-enabling restores them.
+SHEET_FED_KEYS = {"embryomatrix-imported-cases", "embryomatrix-sequencing-runs", "embryomatrix-wga-batches"}
+
+# ---------------------------------------------------------------------------
+# IT-sourced batch data: group flat per-embryo rows into the same nested shape
+# the frontend expects from the kv_store (sheetWga / sheetSeq).
+# Cached in memory for _IT_BATCH_TTL seconds so we don't hit the API on every
+# page load. The cache is busted automatically on TTL expiry; a server restart
+# also clears it.
+# ---------------------------------------------------------------------------
+_it_batch_cache: dict = {}   # "wga"|"seq" -> {"data": list, "at": float}
+_IT_BATCH_TTL = 300           # 5 minutes
+
+def _iso_to_dmy(dt: str) -> str:
+    """'2027-12-20T18:30:00.000Z' or '2027-12-20' → '20.12.2027' (batch-sheet expiry format)."""
+    s = (dt or "")[:10]
+    if len(s) == 10 and s[4] == "-":
+        y, m, d = s.split("-")
+        return f"{d}.{m}.{y}"
+    return ""
+
+def _group_wga(rows: list) -> list:
+    """Group flat per-embryo WGA rows by wga_batch_no → list of batch objects."""
+    from collections import OrderedDict
+    groups: dict = OrderedDict()
+    for r in rows:
+        bn = r.get("wga_batch_no") or ""
+        if not bn:
+            continue
+        if bn not in groups:
+            groups[bn] = {
+                "runId": bn,
+                "kit": {
+                    "name": r.get("kit") or "",
+                    "manufacturer": r.get("manufacturer") or "",
+                    "lot": r.get("lot_no") or "",
+                    "expiry": _iso_to_dmy(r.get("expiry_date") or ""),
+                    "preparedBy": r.get("prepared_by") or "",
+                    "checkedBy": r.get("checked_by") or "",
+                },
+                "samples": [],
+            }
+        groups[bn]["samples"].append({
+            "patient": r.get("patient_name") or "",
+            "embryo": r.get("embryo_tag") or "",
+        })
+    return list(groups.values())
+
+def _group_seq(rows: list) -> list:
+    """Group flat per-embryo SEQ rows by run_id → list of run objects."""
+    from collections import OrderedDict
+    groups: dict = OrderedDict()
+    for r in rows:
+        rid = r.get("run_id") or ""
+        if not rid:
+            continue
+        if rid not in groups:
+            groups[rid] = {
+                "runId": rid,
+                "kit": {
+                    "name": r.get("kit") or "",
+                    "manufacturer": r.get("manufacturer") or "",
+                    "lot": r.get("lot_no") or "",
+                    "expiry": _iso_to_dmy(r.get("expiry_date") or ""),
+                    "preparedBy": r.get("prepared_by") or "",
+                    "checkedBy": r.get("checked_by") or "",
+                },
+                "samples": [],
+            }
+        groups[rid]["samples"].append({
+            "patient": r.get("patient_name") or "",
+            "embryo": r.get("embryo_tag") or "",
+        })
+    return list(groups.values())
+
+def _it_batches_cached(kind: str) -> list:
+    """Return IT batch data for 'wga' or 'seq', from cache or fresh API call."""
+    cached = _it_batch_cache.get(kind)
+    if cached and (time.time() - cached["at"]) < _IT_BATCH_TTL:
+        return cached["data"]
+    try:
+        if kind == "wga":
+            resp = integration_client.get_batches_data()
+            rows = resp.get("response", []) if isinstance(resp, dict) and resp.get("success") else []
+            data = _group_wga(rows)
+        else:
+            resp = integration_client.get_sequence_data()
+            rows = resp.get("response", []) if isinstance(resp, dict) and resp.get("success") else []
+            data = _group_seq(rows)
+        _it_batch_cache[kind] = {"data": data, "at": time.time()}
+    except Exception as exc:
+        logging.warning("IT batch fetch failed (%s): %s", kind, exc)
+        data = cached["data"] if cached else []
+    return data
+
 @app.get("/api/store/{key}")
 def get_store(key: str, db: Session = Depends(get_db)):
+    if not settings.sheet_enabled and key in SHEET_FED_KEYS:
+        if key == "embryomatrix-wga-batches" and integration_client.configured():
+            return {"value": _it_batches_cached("wga")}
+        if key == "embryomatrix-sequencing-runs" and integration_client.configured():
+            return {"value": _it_batches_cached("seq")}
+        return {"value": []}
     row = db.get(KVStore, key)
     return {"value": row.value if row else None}
 
@@ -2310,6 +2426,18 @@ def integration_samples_without_sequence(payload: dict, request: Request):
     return _integration_call(integration_client.get_nipgs_sample_data_without_sequence,
                              str(payload.get("username", "")), str(payload.get("email", "")), str(payload.get("client_name", "")))
 
+@app.post("/api/integration/add-batch")
+def integration_add_batch(payload: dict, request: Request):
+    """Console/test only: push one WGA batch row (add_batch_data). Body = the flat record."""
+    _require_lab_user(request)
+    return _integration_call(integration_client.add_batch_data, payload or {})
+
+@app.post("/api/integration/add-sequence")
+def integration_add_sequence(payload: dict, request: Request):
+    """Console/test only: push one sequencing batch row (add_sequence_data). Body = the flat record."""
+    _require_lab_user(request)
+    return _integration_call(integration_client.add_sequence_data, payload or {})
+
 @app.get("/api/integration/users")
 def integration_users(request: Request):
     _require_user_admin(request)
@@ -2344,6 +2472,14 @@ async def integration_verify_otp(request: Request):
     body = await request.json()
     return _integration_call(integration_client.verify_otp_user, str(body.get("username", "")),
                              str(body.get("email", "")), str(body.get("otp", "")), str(body.get("hash", "")))
+
+@app.post("/api/integration/refresh-batch-cache")
+def integration_refresh_batch_cache(request: Request):
+    """Bust the in-memory WGA/SEQ batch cache so the next store read fetches fresh data from IT.
+    Useful after a batch is pushed or IT's data changes. Admin/lab only."""
+    _require_lab_user(request)
+    _it_batch_cache.clear()
+    return {"ok": True, "cleared": True}
 
 
 def _client_view_from_rec(rec: dict) -> "userstore.UserView":
@@ -2700,6 +2836,9 @@ _last_manual_sync = 0.0
 
 @app.post("/api/sync-sheet")
 def sync_sheet_now(request: Request, db: Session = Depends(get_db), force: bool = False):
+    if not settings.sheet_enabled:
+        # Sheet is cut (API-only mode): report a clean, error-free status so no "sync error" banner shows.
+        return {"errors": 0, "changed": False, "disabled": True, "sources": 0}
     sources = parse_sources(settings.sheet_sources)
     if not sources:
         raise HTTPException(400, "No sheet sources configured")
@@ -2743,6 +2882,8 @@ _background_tasks: set = set()  # keep a reference so the sync task is not garba
 
 @app.on_event("startup")
 async def _startup_sheet_sync():
+    if not settings.sheet_enabled:
+        return  # Google Sheet cut (API-only mode) - no background sync.
     sources = parse_sources(settings.sheet_sources)
     if not sources:
         return
