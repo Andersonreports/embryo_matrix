@@ -506,11 +506,26 @@ _it_batch_cache: dict = {}   # "wga"|"seq" -> {"data": list, "at": float}
 _IT_BATCH_TTL = 300           # 5 minutes
 
 def _iso_to_dmy(dt: str) -> str:
-    """'2027-12-20T18:30:00.000Z' or '2027-12-20' → '20.12.2027' (batch-sheet expiry format)."""
+    """'2027-12-20T18:30:00.000Z' or '2027-12-20' → '20.12.2027' (batch-sheet date format)."""
     s = (dt or "")[:10]
     if len(s) == 10 and s[4] == "-":
         y, m, d = s.split("-")
         return f"{d}.{m}.{y}"
+    return ""
+
+def _batchno_date(bn: str) -> str:
+    """Extract processing date from batch numbers like PGS-025-16102026 → '16.10.2026'.
+    Returns '' when no 8-digit date suffix is found (e.g. ES-4)."""
+    import re as _re
+    import datetime as _dt
+    for run in _re.findall(r"\d+", str(bn or "")):
+        if len(run) >= 8:
+            d8 = run[-8:]
+            try:
+                date = _dt.date(int(d8[4:]), int(d8[2:4]), int(d8[:2]))
+                return date.strftime("%d.%m.%Y")
+            except ValueError:
+                continue
     return ""
 
 def _group_wga(rows: list) -> list:
@@ -524,11 +539,16 @@ def _group_wga(rows: list) -> list:
         if bn not in groups:
             groups[bn] = {
                 "runId": bn,
+                "date": _batchno_date(bn),
+                "instrument": r.get("instrument_name") or "",
+                "instrumentId": r.get("instrument_id") or "",
                 "kit": {
+                    "process": "WGA",
                     "name": r.get("kit") or "",
                     "manufacturer": r.get("manufacturer") or "",
                     "lot": r.get("lot_no") or "",
                     "expiry": _iso_to_dmy(r.get("expiry_date") or ""),
+                    "qty": str(r.get("quantity_used") or "").strip(),
                     "preparedBy": r.get("prepared_by") or "",
                     "checkedBy": r.get("checked_by") or "",
                 },
@@ -537,6 +557,12 @@ def _group_wga(rows: list) -> list:
         groups[bn]["samples"].append({
             "patient": r.get("patient_name") or "",
             "embryo": r.get("embryo_tag") or "",
+            "biopsy": _iso_to_dmy(r.get("biopsy_date") or ""),
+            "received": _iso_to_dmy(r.get("received_date") or ""),
+            "sampleType": r.get("sample_type") or "",
+            "index": r.get("index") or "",
+            "dnaConc": str(r.get("dna_concentration") or "").strip(),
+            "purified": str(r.get("purified_wga_concentration") or "").strip(),
         })
     return list(groups.values())
 
@@ -551,11 +577,18 @@ def _group_seq(rows: list) -> list:
         if rid not in groups:
             groups[rid] = {
                 "runId": rid,
+                "date": _iso_to_dmy(r.get("run_date") or ""),
+                "seqType": r.get("sequence_type") or r.get("seq_type") or "",
+                "instrument": r.get("sequence_platform") or "",
+                "instrumentId": r.get("instrument_id") or "",
+                "operator": r.get("operator") or "",
                 "kit": {
+                    "process": "SEQUENCING",
                     "name": r.get("kit") or "",
                     "manufacturer": r.get("manufacturer") or "",
                     "lot": r.get("lot_no") or "",
                     "expiry": _iso_to_dmy(r.get("expiry_date") or ""),
+                    "qty": str(r.get("quantity_used") or "").strip(),
                     "preparedBy": r.get("prepared_by") or "",
                     "checkedBy": r.get("checked_by") or "",
                 },
@@ -564,6 +597,14 @@ def _group_seq(rows: list) -> list:
         groups[rid]["samples"].append({
             "patient": r.get("patient_name") or "",
             "embryo": r.get("embryo_tag") or "",
+            "received": _iso_to_dmy(r.get("received_date") or ""),
+            "dnaConc": str(r.get("dna_concentration") or "").strip(),
+            "volume": str(r.get("volume") or "").strip(),
+            "pool": r.get("pool_number") or "",
+            "index": r.get("index") or "",
+            "i7": r.get("i7") or "",
+            "i5": r.get("i5") or "",
+            "remarks": r.get("remarks") or "",
         })
     return list(groups.values())
 

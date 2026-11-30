@@ -155,7 +155,7 @@ function openMade(){
  draw();
  d.addEventListener('click',e=>{
   if(e.target===d||e.target.closest('[data-close]')){d.close();return}
-  const viewIt=e.target.closest('.bx-view-it');if(viewIt){const b=itBatches.find(x=>String(x.runId)===viewIt.dataset.rid);if(b)openViewBatch({kind,meta:{batchNo:b.runId},kit:b.kit||{},samples:b.samples||[]});}});
+  const viewIt=e.target.closest('.bx-view-it');if(viewIt){const b=itBatches.find(x=>String(x.runId)===viewIt.dataset.rid);if(b)openViewBatch({kind,meta:{batchNo:b.runId,date:b.date||'',instrument:b.instrument||'',instrumentId:b.instrumentId||'',seqType:b.seqType||'',operator:b.operator||''},kit:b.kit||{},samples:b.samples||[]});}});
  d.showModal()}
 
 // Read-only view of a batch laid out exactly like the downloaded batch sheet:
