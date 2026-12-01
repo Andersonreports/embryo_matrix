@@ -269,15 +269,19 @@ def get_nipgs_sample_data() -> dict:
     return _request("POST", "/genetics/get_nipgs_sample_data", json_body={})
 
 
-def get_nipgs_sample_data_without_wga(username: str, email: str, client_name: str) -> dict:
-    # IT's path keeps their spelling "nigps".
-    return _request("POST", "/genetics/get_nigps_sample_data_without_wga",
-                    json_body={"username": _s(username), "email": _s(email), "client_name": _s(client_name)})
+def get_nipgs_sample_data_without_wga(username: str, email: str, client_name: str = "") -> dict:
+    # IT's path keeps their spelling "nigps". client_name now optional (IT update 2026-12-01).
+    body: dict = {"username": _s(username), "email": _s(email)}
+    if client_name:
+        body["client_name"] = _s(client_name)
+    return _request("POST", "/genetics/get_nigps_sample_data_without_wga", json_body=body)
 
 
-def get_nipgs_sample_data_without_sequence(username: str, email: str, client_name: str) -> dict:
-    return _request("POST", "/genetics/get_nigps_sample_data_without_sequence",
-                    json_body={"username": _s(username), "email": _s(email), "client_name": _s(client_name)})
+def get_nipgs_sample_data_without_sequence(username: str, email: str, client_name: str = "") -> dict:
+    body: dict = {"username": _s(username), "email": _s(email)}
+    if client_name:
+        body["client_name"] = _s(client_name)
+    return _request("POST", "/genetics/get_nigps_sample_data_without_sequence", json_body=body)
 
 
 # ===========================================================================
