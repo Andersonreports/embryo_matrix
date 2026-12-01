@@ -269,6 +269,15 @@ def get_nipgs_sample_data() -> dict:
     return _request("POST", "/genetics/get_nipgs_sample_data", json_body={})
 
 
+def update_nipgs_sample_data(nipgs_sample_data: dict) -> dict:
+    """Update follow-up / outcome fields on a NIPGS sample row.
+    nipgs_sample_data must include sample_id to identify the row, plus any fields to update:
+    followup_contact, followup_phone_email, followup_state, followup_note,
+    current_outcome, current_outcome_date, last_updated_by, last_updated_at."""
+    return _request("POST", "/genetics/update_nipgs_sample_data",
+                    json_body={"nipgs_sample_data": nipgs_sample_data})
+
+
 def get_nipgs_sample_data_without_wga(username: str, email: str, client_name: str = "") -> dict:
     # IT's path keeps their spelling "nigps". client_name now optional (IT update 2026-12-01).
     body: dict = {"username": _s(username), "email": _s(email)}

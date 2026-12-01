@@ -2556,6 +2556,20 @@ def integration_samples_without_sequence(request: Request, payload: dict = None)
     return _integration_call(integration_client.get_nipgs_sample_data_without_sequence,
                              username, email, client_name)
 
+@app.post("/api/integration/update-nipgs-sample")
+def integration_update_nipgs_sample(payload: dict, request: Request):
+    """Update follow-up / outcome fields on a NIPGS sample row.
+    Body: { sample_id, followup_contact, followup_phone_email, followup_state,
+            followup_note, current_outcome, current_outcome_date, ... }
+    last_updated_by and last_updated_at are injected from the logged-in user."""
+    _require_lab_user(request)
+    user = request.state.user
+    data = dict(payload or {})
+    data["last_updated_by"] = user.get("username") or ""
+    from datetime import datetime as _dt
+    data["last_updated_at"] = _dt.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    return _integration_call(integration_client.update_nipgs_sample_data, data)
+
 @app.post("/api/integration/add-batch")
 def integration_add_batch(payload: dict, request: Request):
     """Console/test only: push one WGA batch row (add_batch_data). Body = the flat record."""
