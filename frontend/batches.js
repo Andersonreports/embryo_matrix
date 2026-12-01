@@ -60,6 +60,7 @@ function pending(k){
   if(k==='wga'&&field(e,['wga done on']))continue;
   const patient=e._case?.patient||field(e,['patient name']),received=field(e,['date sample received']);
   if(!patient||!received||SKIP_PATIENT.test(patient))continue;
+  const age=waitDays(received);if(age==null||age>90)continue; // 3-month gateway
   const sid=field(e,['sample id']);
   const units=embryoRowsOf(e),names=units.map(u=>field(u,['embryo id','sample name','embryo name','embryo'])||sid),dup=new Set(names).size<names.length;
   units.forEach((u,i)=>{const tag=dup?`${names[i]||'E'}#${i+1}`:names[i]||'',kk=key(patient,tag);if(!tag||done.has(kk))return;
