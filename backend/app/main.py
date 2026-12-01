@@ -679,7 +679,7 @@ def _it_pgs_cached() -> list:
         return cached["data"]
     try:
         resp = integration_client.get_nipgs_sample_data()
-        rows = resp.get("response", []) if isinstance(resp, dict) and resp.get("success") else []
+        rows = resp.get("dataresponse", resp.get("response", [])) if isinstance(resp, dict) and resp.get("success") else []
         data = _build_pgs_rows(rows)
         _it_pgs_cache["pgs"] = {"data": data, "at": time.time()}
     except Exception as exc:
@@ -2537,16 +2537,24 @@ def integration_sequence(request: Request):
     return _integration_call(integration_client.get_sequence_data)
 
 @app.post("/api/integration/samples/without-wga")
-def integration_samples_without_wga(payload: dict, request: Request):
+def integration_samples_without_wga(request: Request, payload: dict = None):
     _require_lab_user(request)
+    user = request.state.user
+    username = user.get("username") or ""
+    email    = user.get("email") or ""
+    client_name = str((payload or {}).get("client_name", ""))
     return _integration_call(integration_client.get_nipgs_sample_data_without_wga,
-                             str(payload.get("username", "")), str(payload.get("email", "")), str(payload.get("client_name", "")))
+                             username, email, client_name)
 
 @app.post("/api/integration/samples/without-sequence")
-def integration_samples_without_sequence(payload: dict, request: Request):
+def integration_samples_without_sequence(request: Request, payload: dict = None):
     _require_lab_user(request)
+    user = request.state.user
+    username = user.get("username") or ""
+    email    = user.get("email") or ""
+    client_name = str((payload or {}).get("client_name", ""))
     return _integration_call(integration_client.get_nipgs_sample_data_without_sequence,
-                             str(payload.get("username", "")), str(payload.get("email", "")), str(payload.get("client_name", "")))
+                             username, email, client_name)
 
 @app.post("/api/integration/add-batch")
 def integration_add_batch(payload: dict, request: Request):
