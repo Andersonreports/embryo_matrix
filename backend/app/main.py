@@ -503,6 +503,7 @@ SHEET_FED_KEYS = {"embryomatrix-imported-cases", "embryomatrix-sequencing-runs",
 # also clears it.
 # ---------------------------------------------------------------------------
 _it_batch_cache: dict = {}   # "wga"|"seq" -> {"data": list, "at": float}
+_it_pgs_cache:   dict = {}   # "pgs"      -> {"data": list, "at": float}
 _IT_BATCH_TTL = 300           # 5 minutes
 
 def _iso_to_dmy(dt: str) -> str:
@@ -511,6 +512,14 @@ def _iso_to_dmy(dt: str) -> str:
     if len(s) == 10 and s[4] == "-":
         y, m, d = s.split("-")
         return f"{d}.{m}.{y}"
+    return ""
+
+def _iso_to_dmy_dash(dt: str) -> str:
+    """'2027-12-20T18:30:00.000Z' or '2027-12-20' → '20-12-2027' (registry date format)."""
+    s = (dt or "")[:10]
+    if len(s) == 10 and s[4] == "-":
+        y, m, d = s.split("-")
+        return f"{d}-{m}-{y}"
     return ""
 
 def _batchno_date(bn: str) -> str:
@@ -608,6 +617,76 @@ def _group_seq(rows: list) -> list:
         })
     return list(groups.values())
 
+def _build_pgs_rows(rows: list) -> list:
+    """Map IT pgs_nipgs_sample_list rows to the lowercase space-separated field dict
+    the frontend's field() helper reads from each registry row."""
+    out = []
+    for r in rows:
+        out.append({
+            "sample id":             r.get("sample_id") or "",
+            "patient name":          r.get("patient_name") or "",
+            "embryo name":           r.get("embryo_name") or "",
+            "number of embryos":     str(r.get("no_of_embryos") or ""),
+            "test name":             r.get("test_name") or "",
+            "center name":           r.get("center_name") or "",
+            "location":              r.get("location") or "",
+            "age":                   str(r.get("age") or ""),
+            "embryologist name":     r.get("embryologist_name") or "",
+            "date of biopsy":        _iso_to_dmy_dash(r.get("date_of_biopsy") or ""),
+            "date sample received":  _iso_to_dmy_dash(r.get("received_date") or ""),
+            "received by":           r.get("received_by") or "",
+            "box number":            r.get("box_number") or "",
+            "remarks":               r.get("remarks") or "",
+            "dna conc unpurified":   str(r.get("dna_conc_unpurified") or ""),
+            "dna conc purified":     str(r.get("dna_conc_purified") or ""),
+            "wga done on":           _iso_to_dmy_dash(r.get("wga_done_on") or ""),
+            "wga done by":           r.get("wga_done_by") or "",
+            "wga storage box":       r.get("wga_storage_box") or "",
+            "kit detail":            r.get("kit_detail") or "",
+            "seq platform":          r.get("sequence_platform") or "",
+            "seq date":              _iso_to_dmy_dash(r.get("sequence_date") or ""),
+            "run id":                r.get("run_id") or "",
+            "ngs report":            _iso_to_dmy_dash(r.get("ngs_report") or ""),
+            "attune upload":         _iso_to_dmy_dash(r.get("attune_upload") or ""),
+            "report date":           _iso_to_dmy_dash(r.get("report_date") or ""),
+            "report tentative date": _iso_to_dmy_dash(r.get("report_tentative_date") or ""),
+            "report status":         r.get("report_status") or "",
+            "month":                 r.get("month") or "",
+            "transferred on":        _iso_to_dmy_dash(r.get("transferred_on") or ""),
+            "transferred by":        r.get("transferred_by") or "",
+            "transfer details":      r.get("transferred_details") or "",
+            "embryo grade":          r.get("embryo_grade") or "",
+            "karyotype":             r.get("karyotype") or "",
+            "conclusion":            r.get("pgta_result") or "",
+            "qc":                    r.get("qc") or "",
+            "gender":                r.get("gender") or "",
+            "sex chromosome":        r.get("sex_chromosome") or "",
+            "autosomes":             r.get("autosomes") or "",
+            "karyotype normal wf":   r.get("karyotype_normal_wf") or "",
+            "mapd":                  str(r.get("mapd") or ""),
+            "mtcopy":                str(r.get("mtcopy") or ""),
+            "unique reads":          str(r.get("unique_reads") or ""),
+            "bincv":                 str(r.get("bincv") or ""),
+            "cnvmergecv":            str(r.get("cnvmergecv") or ""),
+            "cnvpq":                 str(r.get("cnvpq") or ""),
+        })
+    return out
+
+def _it_pgs_cached() -> list:
+    """Return IT PGS registry rows, from cache or fresh API call."""
+    cached = _it_pgs_cache.get("pgs")
+    if cached and (time.time() - cached["at"]) < _IT_BATCH_TTL:
+        return cached["data"]
+    try:
+        resp = integration_client.get_nipgs_sample_data()
+        rows = resp.get("response", []) if isinstance(resp, dict) and resp.get("success") else []
+        data = _build_pgs_rows(rows)
+        _it_pgs_cache["pgs"] = {"data": data, "at": time.time()}
+    except Exception as exc:
+        logging.warning("IT PGS fetch failed: %s", exc)
+        data = cached["data"] if cached else []
+    return data
+
 def _it_batches_cached(kind: str) -> list:
     """Return IT batch data for 'wga' or 'seq', from cache or fresh API call."""
     cached = _it_batch_cache.get(kind)
@@ -635,6 +714,8 @@ def get_store(key: str, db: Session = Depends(get_db)):
             return {"value": _it_batches_cached("wga")}
         if key == "embryomatrix-sequencing-runs" and integration_client.configured():
             return {"value": _it_batches_cached("seq")}
+        if key == "embryomatrix-imported-cases" and integration_client.configured():
+            return {"value": _it_pgs_cached()}
         return {"value": []}
     row = db.get(KVStore, key)
     return {"value": row.value if row else None}
@@ -2516,10 +2597,10 @@ async def integration_verify_otp(request: Request):
 
 @app.post("/api/integration/refresh-batch-cache")
 def integration_refresh_batch_cache(request: Request):
-    """Bust the in-memory WGA/SEQ batch cache so the next store read fetches fresh data from IT.
-    Useful after a batch is pushed or IT's data changes. Admin/lab only."""
+    """Bust the in-memory WGA/SEQ + PGS cache so the next store read fetches fresh data from IT."""
     _require_lab_user(request)
     _it_batch_cache.clear()
+    _it_pgs_cache.clear()
     return {"ok": True, "cleared": True}
 
 

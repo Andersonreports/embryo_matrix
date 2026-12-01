@@ -253,7 +253,7 @@ def add_sequence_data(sequence_batch_data: dict) -> dict:
 
 
 # ===========================================================================
-# 4..7. Reads: batches / sequence / NIPGS samples pending wga or sequence
+# 4..8. Reads: batches / sequence / NIPGS samples
 # ===========================================================================
 
 def get_batches_data() -> dict:
@@ -262,6 +262,11 @@ def get_batches_data() -> dict:
 
 def get_sequence_data() -> dict:
     return _request("GET", "/genetics/get_sequence_data")
+
+
+def get_nipgs_sample_data() -> dict:
+    """Full PGS/NIPGS sample list (all rows, no client filter). POST with empty body."""
+    return _request("POST", "/genetics/get_nipgs_sample_data", json_body={})
 
 
 def get_nipgs_sample_data_without_wga(username: str, email: str, client_name: str) -> dict:
