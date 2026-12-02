@@ -1,12 +1,17 @@
-"""Logins live in two separate databases: client logins (the role shown as "Client", internally
-`embryologist`) in PostgreSQL, team/staff logins in MySQL. Each connection falls back to a local
-SQLite file when its URL is blank, so the split runs before the real servers are wired.
+"""Logins live in two separate databases: client/embryologist logins in PostgreSQL (IT-managed),
+team/staff logins in MySQL. Each connection falls back to a local SQLite file when its URL is
+blank, so the split runs before the real servers are wired.
+
+Two external (non-staff) roles exist:
+  CLIENT_ROLE = "client"       — a fertility-centre login; sees samples from their center only.
+  EMBRYOLOGIST_ROLE = "embryologist" — a cross-client person login; sees all samples they handled
+                                       across every center, filterable by center.
 
 The rest of the app talks to users ONLY through this module's repository functions (find/create/
 update/delete/list). They return a plain UserView whose attributes mirror the old ORM row
 (username, email, password_hash, role, client_name, client_branch, embryologist_name) so call
 sites that read u.client_name etc. keep working. Creation and role changes route to the right
-database automatically: client role -> PostgreSQL, every other role -> MySQL.
+database automatically: client/embryologist role -> PostgreSQL, every other role -> MySQL.
 """
 from __future__ import annotations
 
@@ -19,9 +24,9 @@ from sqlalchemy.orm import sessionmaker, DeclarativeBase, Mapped, mapped_column
 
 from .config import settings, DB_DIR
 
-# The single role that means "a fertility-centre / client login". Kept as the existing value so
-# the app's many role checks (sidebar, follow-ups, TRFs, whoami) do not have to change.
-CLIENT_ROLE = "embryologist"
+# External (non-staff) login roles — both live in IT's PostgreSQL (client_users table).
+CLIENT_ROLE = "client"             # fertility-centre login: sees that center's samples only
+EMBRYOLOGIST_ROLE = "embryologist" # cross-client person login: sees all samples they handled
 
 
 def _sqlite_engine(sqlite_name: str):
@@ -66,7 +71,7 @@ class ClientUser(ClientBase):
     username: Mapped[str] = mapped_column(String(80), index=True)
     email: Mapped[str | None] = mapped_column(String(190), index=True, nullable=True)
     password_hash: Mapped[str] = mapped_column(String(255))
-    role: Mapped[str] = mapped_column(String(30), default=CLIENT_ROLE)
+    role: Mapped[str] = mapped_column(String(30), default=CLIENT_ROLE)  # 'client' or 'embryologist'
     client_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
     client_branch: Mapped[str | None] = mapped_column(String(120), nullable=True)
     embryologist_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
@@ -120,7 +125,7 @@ def _model_session(store: str):
 
 
 def _store_for_role(role: str) -> str:
-    return "client" if (role or "") == CLIENT_ROLE else "team"
+    return "client" if (role or "") in (CLIENT_ROLE, EMBRYOLOGIST_ROLE) else "team"
 
 
 def _to_view(row, store: str) -> UserView:

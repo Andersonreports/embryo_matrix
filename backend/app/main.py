@@ -107,7 +107,7 @@ RESULT_EDIT_ROLES = {"admin", "senior_executive", "team_lead"}
 # Who may approve uploaded results for release to clients.
 RESULT_APPROVE_ROLES = {"admin", "senior_executive"}
 USER_ADMIN_ROLES = {"admin", "senior_executive"}
-ALL_ROLES = ["admin", "senior_executive", "team_lead", "member", "coordinator", "reporting_person", "embryologist"]
+ALL_ROLES = ["admin", "senior_executive", "team_lead", "member", "coordinator", "reporting_person"]
 # The report released date column (NGS report date). The reporting_person role may edit ONLY this
 # column via /api/cell-edits; result editors may edit it and the other EDITABLE_COLUMNS.
 REPORT_DATE_COLUMN = "ngs report"
@@ -140,12 +140,23 @@ _ROLE_RULES = {
         ("GET", r"/api/pgta/.+"), ("POST", r"/api/pgta/.+"),
         ("PATCH", r"/api/sample-remarks/[^/]+"),
     ],
-    "embryologist": [
+    # External roles: client (center login) and embryologist (cross-client person login).
+    # Both get the same route access — the difference is in what DATA they see (filtered server-side).
+    "client": [
+        ("GET",  r"/api/store/.+"),
         ("POST", r"/api/(trf|trf-image|trf/preview-pdf)"), ("GET", r"/api/trf-image/[^/]+"),
-        ("GET", r"/api/followups"), ("POST", r"/api/followups/save"), ("GET", r"/api/my-embryos"),
-        ("GET", r"/api/my-trfs"), ("GET", r"/api/trf/\d+/signed"),
+        ("GET",  r"/api/followups"), ("POST", r"/api/followups/save"), ("GET", r"/api/my-embryos"),
+        ("GET",  r"/api/my-trfs"), ("GET", r"/api/trf/\d+/signed"),
         ("POST", r"/api/new-samples(/trf)?"),
-        ("GET", r"/api/cases/[^/]+/images"), ("GET", r"/uploads/.+"),
+        ("GET",  r"/api/cases/[^/]+/images"), ("GET", r"/uploads/.+"),
+    ],
+    "embryologist": [
+        ("GET",  r"/api/store/.+"),
+        ("POST", r"/api/(trf|trf-image|trf/preview-pdf)"), ("GET", r"/api/trf-image/[^/]+"),
+        ("GET",  r"/api/followups"), ("POST", r"/api/followups/save"), ("GET", r"/api/my-embryos"),
+        ("GET",  r"/api/my-trfs"), ("GET", r"/api/trf/\d+/signed"),
+        ("POST", r"/api/new-samples(/trf)?"),
+        ("GET",  r"/api/cases/[^/]+/images"), ("GET", r"/uploads/.+"),
     ],
 }
 # Logging in must always be reachable, whatever role a STALE cookie in the browser belongs to.
@@ -183,11 +194,9 @@ async def identify_user(request: Request, call_next):
             v = userstore.find_by_credentials(sess["username"], sess.get("email", ""))
             if v:
                 sess = {"username": v.username, "role": v.role, "email": v.email or ""}
-            elif sess.get("role") == userstore.CLIENT_ROLE and integration_client.configured():
-                # API-only client: it isn't in any local store, so we can't re-resolve it here. The
-                # session token is signed and time-limited, so trust it as-is (a client's role never
-                # changes - it is always the client role). Without this, every request after the OTP
-                # would null the session and bounce the client back to the login page.
+            elif sess.get("role") in (userstore.CLIENT_ROLE, userstore.EMBRYOLOGIST_ROLE) and integration_client.configured():
+                # API-only external login (client or embryologist): not in any local store, so we
+                # can't re-resolve it here. The session token is signed and time-limited — trust it.
                 pass
             else:
                 sess = None
@@ -290,7 +299,9 @@ async def login(request: Request, db: Session = Depends(get_db)):
             raise HTTPException(401, "Wrong username, email or password")
         if not it_hash:
             raise HTTPException(502, "Could not start verification. Please try again.")
-        key = auth.start_pending_external(username, userstore.CLIENT_ROLE, email, it_hash)
+        # Use the user's actual role if found locally (client vs embryologist); default to client.
+        it_role = u.role if (u and u.is_client) else userstore.CLIENT_ROLE
+        key = auth.start_pending_external(username, it_role, email, it_hash)
         resp = JSONResponse({"ok": True, "otp": True, "sentTo": _mask_email(email)})
         resp.set_cookie(auth.PENDING, key, max_age=auth.OTP_SECONDS, httponly=True, samesite="lax")
         return resp
@@ -413,12 +424,20 @@ def _session_user(user: dict):
     username is not unique on its own - two logins can share one and the email tells them apart."""
     return userstore.find_by_credentials((user or {}).get("username", "") or "", (user or {}).get("email", "") or "")
 
+def _is_external(role: str) -> bool:
+    """True for any external (non-staff) login: client center login or cross-client embryologist."""
+    return role in (userstore.CLIENT_ROLE, userstore.EMBRYOLOGIST_ROLE)
+
 @app.get("/api/whoami")
 def whoami(request: Request, db: Session = Depends(get_db)):
     user = request.state.user or {}
     out = {"username": user.get("username") or "", "role": user.get("role") or "", "signedIn": settings.builtin_login}
-    if user.get("role") == "embryologist":  # a client login: the TRF's hospital / centre name is filled in from this
-        out["clientLabel"] = _client_label(_session_user(user))
+    if _is_external(user.get("role", "")):
+        u = _session_user(user)
+        out["clientLabel"] = _client_label(u)
+        # For embryologist logins, also expose their registered name for the welcome card
+        if user.get("role") == userstore.EMBRYOLOGIST_ROLE and u:
+            out["embryologistName"] = u.embryologist_name or u.username
     return out
 
 def _client_label(u) -> str:
@@ -709,14 +728,29 @@ def _it_batches_cached(kind: str) -> list:
     return data
 
 @app.get("/api/store/{key}")
-def get_store(key: str, db: Session = Depends(get_db)):
+def get_store(key: str, request: Request, db: Session = Depends(get_db)):
     if not settings.sheet_enabled and key in SHEET_FED_KEYS:
         if key == "embryomatrix-wga-batches" and integration_client.configured():
             return {"value": _it_batches_cached("wga")}
         if key == "embryomatrix-sequencing-runs" and integration_client.configured():
             return {"value": _it_batches_cached("seq")}
         if key == "embryomatrix-imported-cases" and integration_client.configured():
-            return {"value": _it_pgs_cached()}
+            rows = _it_pgs_cached()
+            user = getattr(request.state, "user", {}) or {}
+            role = user.get("role", "")
+            if role == userstore.CLIENT_ROLE:
+                # Center login: show only samples from their center
+                u = userstore.find_by_credentials(user.get("username", ""), user.get("email", ""))
+                cn = ((u.client_name or "") if u else "").strip().lower()
+                if cn:
+                    rows = [r for r in rows if cn in (r.get("center name") or "").lower()]
+            elif role == userstore.EMBRYOLOGIST_ROLE:
+                # Cross-client embryologist: show all samples they handled across all centers
+                u = userstore.find_by_credentials(user.get("username", ""), user.get("email", ""))
+                en = ((u.embryologist_name or "") if u else "").strip().lower()
+                if en:
+                    rows = [r for r in rows if en in (r.get("embryologist name") or "").lower()]
+            return {"value": rows}
         return {"value": []}
     row = db.get(KVStore, key)
     return {"value": row.value if row else None}
@@ -1606,7 +1640,7 @@ async def submit_trf(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(400, "Invalid form data")
     data = _clean_trf(raw if isinstance(raw, dict) else {})
     cu = request.state.user or {}
-    if cu.get("role") == "embryologist":  # a client login can only send TRFs in its own name
+    if _is_external(cu.get("role", "")):  # external login (client/embryologist) can only send TRFs in their own name
         label = _client_label(_session_user(cu))
         if label:
             data["hospital"] = label
@@ -1740,8 +1774,8 @@ async def preview_trf_pdf(request: Request):
     return Response(content=pdf, media_type="application/pdf", headers={"Content-Disposition": 'inline; filename="TRF.pdf"'})
 
 def _can_touch_signed(user: dict, t: TrfSubmission):
-    """Staff may use any TRF's signed copy; an embryologist only the forms they submitted themselves."""
-    if user.get("role") == "embryologist" and (t.submitted_by or "") != (user.get("username") or ""):
+    """Staff may use any TRF's signed copy; an external login only the forms they submitted themselves."""
+    if _is_external(user.get("role", "")) and (t.submitted_by or "") != (user.get("username") or ""):
         raise HTTPException(403, "You can only use the TRFs you submitted")
 
 @app.get("/api/my-trfs")
@@ -2021,7 +2055,7 @@ def _fu_view(user: dict, f: Followup, outs: list, hist: dict | None = None):
     """What this login may see of a follow-up. The client's embryologist sees everything of their own; Anderson's
     staff see only the embryos the client has agreed to share (share == "Yes"), and nothing if there are none."""
     out = _fu_out(f, outs, hist)
-    if user.get("role") == "embryologist":
+    if _is_external(user.get("role", "")):
         return out
     ok = {_norm_name(e.get("label")) for e in (f.embryos or []) if e.get("share") == "Yes"}
     if not ok:
@@ -2067,9 +2101,9 @@ def _client_sees(u, center: str = "", hospital: str = "", location: str = "") ->
     return bool(branch_words and branch_words <= all_words)
 
 def _embryologist_sees(db: Session, user: dict, f: Followup) -> bool:
-    """An embryologist login sees only the follow-ups of their own embryos: TRFs they submitted, or patients whose
+    """An external login sees only the follow-ups of their own embryos: TRFs they submitted, or patients whose
     Embryologist in the sheet is the name saved on their login (falls back to the username)."""
-    if user.get("role") != "embryologist":
+    if not _is_external(user.get("role", "")):
         return True
     uname = user.get("username") or ""
     if f.owner and f.owner == uname:
@@ -2212,7 +2246,7 @@ def _sync_sheet_followups(db: Session, emb_name: str, client_name: str = "", loo
 @app.get("/api/followups")
 def list_followups(request: Request, db: Session = Depends(get_db)):
     user = request.state.user or {}
-    if user.get("role") == "embryologist":
+    if _is_external(user.get("role", "")):
         u = _session_user(user)
         if u:
             try:
@@ -2266,7 +2300,7 @@ def my_embryos(request: Request, db: Session = Depends(get_db)):
     test, sequencer, kit and storage, plus each embryo's result (Euploid / Aneuploid / Mosaic /
     Inconclusive). The result is approval-gated: it stays "No result" until the result file is approved."""
     user = request.state.user or {}
-    if user.get("role") != "embryologist":
+    if not _is_external(user.get("role", "")):
         raise HTTPException(403, "Only a client login has an embryo list")
     u = _session_user(user)
     if u and (u.embryologist_name or u.client_name):
@@ -2668,14 +2702,14 @@ def create_user(payload: dict, request: Request, db: Session = Depends(get_db)):
     if userstore.credentials_exist(name, email or ""):
         raise HTTPException(409, "That username + email combination already exists")
     client_name = str(payload.get("client", "")).strip()[:120] or None
-    # Client details only belong to a client login; drop them for any other role.
-    if role != userstore.CLIENT_ROLE:
+    # Client details (center name/branch) only apply to a center login; embryologist logins use
+    # embryologist_name instead. Drop client_name for all other roles.
+    if not _is_external(role):
         client_name = None
-    # Anderson employee ID: required for a staff (team) login, never for a client (clients live in a
-    # separate table that has no such column).
+    # Anderson employee ID: required for a staff (team) login, never for external logins.
     emp_raw = str(payload.get("anderson_emp_id", payload.get("emp_id", ""))).strip()
     anderson_emp_id = None
-    if role != userstore.CLIENT_ROLE:
+    if not _is_external(role):
         if not emp_raw:
             raise HTTPException(400, "Anderson employee ID is required for a staff login")
         if not emp_raw.isdigit():
@@ -2684,7 +2718,7 @@ def create_user(payload: dict, request: Request, db: Session = Depends(get_db)):
     emb_name = str(payload.get("name", "")).strip()[:120] or None
     branch = (str(payload.get("branch", "")).strip()[:120] or None) if client_name else None
     actor = (request.state.user or {}).get("username", "")
-    if role == userstore.CLIENT_ROLE and integration_client.configured():
+    if _is_external(role) and integration_client.configured():
         # Client logins are created THROUGH IT's integration (writes the same client_users PG); we never
         # write a client row directly. Team logins always go straight to the DB below.
         u = _client_api_create(username=name, email=email, password=password, client_name=client_name,
@@ -2710,8 +2744,8 @@ def update_user(username: str, payload: dict, request: Request, db: Session = De
         if u.role in USER_ADMIN_ROLES and role not in USER_ADMIN_ROLES and _staff_count(db, u.username) == 0:
             raise HTTPException(400, "At least one admin or senior executive must remain")
         changes["role"] = role; notes.append(f"role {u.role} → {role}")
-        # Leaving the client role drops its client linkage; entering it lets the fields below apply.
-        if role != userstore.CLIENT_ROLE:
+        # Leaving an external role drops client linkage; entering one lets the fields below apply.
+        if not _is_external(role):
             changes["client_name"] = None; changes["client_branch"] = None
     if payload.get("password"):
         if len(str(payload["password"])) < 6:
@@ -2724,17 +2758,17 @@ def update_user(username: str, payload: dict, request: Request, db: Session = De
         changes["email"] = new_email
     if "name" in payload:
         changes["embryologist_name"] = str(payload["name"]).strip()[:120] or None
-    # Client name/branch only apply when the account is (or is becoming) a client login.
-    becomes_client = changes.get("role", u.role) == userstore.CLIENT_ROLE
+    # Client name/branch only apply when the account is (or is becoming) an external login.
+    becomes_client = _is_external(changes.get("role", u.role))
     if "client" in payload and becomes_client:
         changes["client_name"] = str(payload["client"]).strip()[:120] or None
     if ("branch" in payload or "client" in payload) and becomes_client:
         cn = changes.get("client_name", u.client_name)
         changes["client_branch"] = (str(payload.get("branch", "")).strip()[:120] or None) if cn else None
     actor = (request.state.user or {}).get("username", "")
-    if u.is_client and changes.get("role", u.role) == userstore.CLIENT_ROLE and integration_client.configured():
-        # Client staying a client -> update THROUGH IT's integration (same client_users PG). A role change
-        # that crosses the client/team line falls through to userstore.update, which moves the row.
+    if u.is_client and _is_external(changes.get("role", u.role)) and integration_client.configured():
+        # External login staying external -> update THROUGH IT's integration (same client_users PG). A role
+        # change that crosses the external/team line falls through to userstore.update, which moves the row.
         u = _client_api_update(
             u, new_email=changes.get("email", None), new_password=str(payload.get("password", "")),
             client_name=changes.get("client_name", u.client_name),
@@ -2818,7 +2852,7 @@ def set_embryologist_link(payload: dict, request: Request, db: Session = Depends
     name = str(payload.get("username", "")).strip().lower()
     email = str(payload.get("email", "")).strip()
     u = userstore.find_by_credentials(name, email) if email else userstore.find_by_username(name)
-    if not u or u.role != userstore.CLIENT_ROLE:
+    if not u or not u.is_client:
         raise HTTPException(404, "No such embryologist login")
     client_name = str(payload.get("client", "")).strip()[:120] or None
     u = userstore.update(u.username, {
@@ -2865,13 +2899,13 @@ def save_followup(payload: dict, request: Request, db: Session = Depends(get_db)
     f = db.query(Followup).filter(Followup.case_key == key).first()
     if f and not _embryologist_sees(db, user, f):
         raise HTTPException(403, "This follow-up belongs to another embryologist")
-    is_client = user.get("role") == "embryologist"
+    is_client = _is_external(user.get("role", ""))
     existed = bool(f)
     shared_labels = {_norm_name(e.get("label")) for e in ((f.embryos if f else None) or []) if e.get("share") == "Yes"}
     if f and not is_client and not shared_labels:
         raise HTTPException(404, "No follow-up shared by the client for this case")
     if not f:
-        if user.get("role") == "embryologist":
+        if is_client:
             raise HTTPException(403, "Only a team lead or admin can start a follow-up")
         f = Followup(case_key=key, source="manual")
         db.add(f)
