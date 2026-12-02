@@ -2887,6 +2887,46 @@ def bulk_followups(payload: dict, request: Request, db: Session = Depends(get_db
     log_activity(db, "followup_save", f"Started {made} follow-up(s) from the sheet ({skipped} already existed)", request=request)
     return {"created": made, "skipped": skipped}
 
+def _sync_followup_to_it(case_key: str, f, outs: list, username: str) -> None:
+    """Best-effort: push follow-up contact/state/outcome/visibility fields to IT's
+    update_nipgs_sample_data for every embryo row in this case. Silently skips if
+    integration is not configured or no matching IT rows are found. Never raises."""
+    if not integration_client.configured():
+        return
+    rows = _it_pgs_cached()
+    matching = [r for r in rows if (r.get("sample id") or "") == case_key]
+    if not matching:
+        return
+    # Build outcome map: normalised embryo name → EmbryoOutcome row
+    out_map = {(o.embryo_label or "").strip().lower(): o for o in outs}
+    # Build share map: normalised embryo label → "Yes"/"No" from local embryo list
+    share_map = {_norm_name((e.get("label") or "")): e.get("share", "") for e in (f.embryos or [])}
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    for row in matching:
+        it_id = row.get("_it_id")
+        if not it_id:
+            continue
+        emb_name = (row.get("embryo name") or "").strip().lower()
+        o = out_map.get(emb_name)
+        share = share_map.get(_norm_name(row.get("embryo name") or ""), "")
+        try:
+            integration_client.update_nipgs_sample_data({
+                "id":                   it_id,
+                "followup_contact":     f.contact_name or "",
+                "followup_phone_email": f.contact_detail or "",
+                "followup_state":       f.state or "",
+                "followup_note":        f.note or "",
+                "followup_updated_at":  now,
+                "current_outcome":      (o.status if o else "") or "",
+                "current_outcome_date": (o.event_date if o else "") or "",
+                "team_visibility":      share,
+                "last_updated_by":      username,
+                "last_updated_at":      now,
+            })
+        except Exception:
+            logging.getLogger(__name__).exception("IT followup sync failed for _it_id=%s case=%s", it_id, case_key)
+
+
 @app.post("/api/followups/save")
 def save_followup(payload: dict, request: Request, db: Session = Depends(get_db)):
     """Create or update one follow-up record and its per-embryo outcomes in one call. An embryologist may only update
@@ -2974,6 +3014,7 @@ def save_followup(payload: dict, request: Request, db: Session = Depends(get_db)
     db.commit()
     log_activity(db, "followup_save", f"{f.patient or key} · " + ("; ".join(changes) if changes else (f.state or "details updated")), request=request)
     outs = db.query(EmbryoOutcome).filter(EmbryoOutcome.case_key == key).all()
+    _sync_followup_to_it(key, f, outs, user.get("username") or "")
     hist: dict = {}
     for h in db.query(OutcomeHistory).filter(OutcomeHistory.case_key == key).order_by(OutcomeHistory.id).all():
         hist.setdefault(h.embryo_label, []).append(_hist_out(h))
