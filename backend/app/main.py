@@ -1109,7 +1109,15 @@ def post_new_sample(payload: NewSampleIn, request: Request, db: Session = Depend
     names = [str(n or "").strip()[:200] for n in payload.embryoNames][:50]
     values = {k: str(v or "").strip()[:500] for k, v in payload.model_dump(exclude={"embryoNames", "embryo"}).items()}
     if not values["sampleId"] or not values["patient"] or not values["test"]:
-        raise HTTPException(400, "Sample ID, patient name and test are required")
+        raise HTTPException(400, "Anderson ID, patient name and test name are required")
+    if not values.get("embryos"):
+        raise HTTPException(400, "Number of embryos is required")
+    if not values.get("receivedDate"):
+        raise HTTPException(400, "Date sample received is required")
+    if not values.get("biopsyDate"):
+        raise HTTPException(400, "Date of biopsy is required")
+    if not names or any(not n for n in names):
+        raise HTTPException(400, "All embryo tags must be filled in")
     out = new_samples.add(values, names, user.get("username") or "Unknown")
     if not out["ok"]:
         d = out["duplicates"]
