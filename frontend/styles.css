@@ -2578,6 +2578,7 @@ body.role-coordinator #patientDetail .patient-detail-v2{padding-bottom:6px}
 .embryo-table.run-live-table th:nth-child(4),.embryo-table.run-live-table td:nth-child(4){width:auto}
 
 .db-addsample{border-color:#0a7180;color:#0a7180}.db-addsample .db-plus{background:none;color:#0a7180;font-size:20px;line-height:1;margin-right:-2px}
+.fu-addsample-dlg .req-star{color:#c0392b;font-weight:700;margin-left:2px;font-size:13px}
 .fu-addsample-dlg.fu-addsample-dlg{width:min(960px,calc(100vw - 40px))!important;max-width:none!important}
 .fu-addsample-dlg .vu-dhead h3{font-size:24px}
 .fu-addsample-dlg .vu-dbody{padding:26px 32px 30px}
