@@ -107,7 +107,7 @@ RESULT_EDIT_ROLES = {"admin", "senior_executive", "team_lead"}
 # Who may approve uploaded results for release to clients.
 RESULT_APPROVE_ROLES = {"admin", "senior_executive"}
 USER_ADMIN_ROLES = {"admin", "senior_executive"}
-ALL_ROLES = ["admin", "senior_executive", "team_lead", "member", "coordinator", "reporting_person"]
+ALL_ROLES = ["admin", "senior_executive", "team_lead", "member", "coordinator", "reporting_person", "client", "embryologist"]
 # The report released date column (NGS report date). The reporting_person role may edit ONLY this
 # column via /api/cell-edits; result editors may edit it and the other EDITABLE_COLUMNS.
 REPORT_DATE_COLUMN = "ngs report"
