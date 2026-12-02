@@ -625,8 +625,8 @@ def _build_pgs_rows(rows: list) -> list:
         out.append({
             "sample id":             r.get("sample_id") or "",
             "patient name":          r.get("patient_name") or "",
-            "embryo name":           r.get("embryo_name") or "",
-            "number of embryos":     str(r.get("no_of_embryos") or ""),
+            "embryo name":           r.get("embryo_tag") or r.get("embryo_name") or "",
+            "number of embryos":     "1",  # each IT row is one embryo
             "test name":             r.get("test_name") or "",
             "center name":           r.get("center_name") or "",
             "location":              r.get("location") or "",
