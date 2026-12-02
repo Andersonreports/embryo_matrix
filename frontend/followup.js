@@ -65,7 +65,7 @@ function testsHtml(t){
    ${k==='tera'?`<label class="fu-f"><span>Biopsy time</span><input class="ot-time" type="time" value="${esc(v.biopsyTime||'')}"></label>
    <label class="fu-f"><span>Result</span><select class="ot-result"><option value="">— Select —</option>${[...TERA_RESULTS,...(v.result&&!TERA_RESULTS.includes(v.result)?[v.result]:[])].map(r=>`<option${v.result===r?' selected':''}>${esc(r)}</option>`).join('')}</select></label>`:`<label class="fu-f"><span>Result</span><input class="ot-result" value="${esc(v.result||'')}" placeholder="Result"></label>`}
    <label class="fu-f"><span>Other details</span><input class="ot-note" value="${esc(v.note||'')}" placeholder="Report no., remarks…"></label></div></div>`}).join('')}</div></div>`}
-const isClient=()=>currentUser&&currentUser.role==='embryologist';
+const isClient=()=>currentUser&&(currentUser.role==='client'||currentUser.role==='embryologist');
 const shareCtl=e=>isClient()?`<div class="oe-share${e.share==='Yes'?' yes':e.share==='No'?' no':' unset'}" title="Anderson can see this embryo's follow-up only if you choose Yes"><span class="oe-share-lbl">Share follow-up with Anderson</span><span class="oe-share-seg" role="group" aria-label="Share with Anderson"><button type="button" class="oe-share-btn${e.share==='Yes'?' on':''}" data-share="Yes" aria-pressed="${e.share==='Yes'}">Yes</button><button type="button" class="oe-share-btn${e.share==='No'?' on':''}" data-share="No" aria-pressed="${e.share==='No'}">No</button></span>${e.share?'':'<em class="oe-share-hint">Choose one</em>'}</div>`:'';
 let editorSeq=0;
 function editorHtml(embryos,om){
@@ -182,7 +182,7 @@ let bkQ='',bkKey='n',bkDir=-1,bkAll=false,clQ='',clAll=false,filtersOpen=false,d
 
 // ---------------- Tasks (card queue) ----------------
 function tasksHtml(){
- const mine=currentUser&&currentUser.role==='embryologist';if(mine&&!viewChosen)taskView='embryo';
+ const mine=currentUser&&(currentUser.role==='client'||currentUser.role==='embryologist');if(mine&&!viewChosen)taskView='embryo';
  const embs=[...new Set(FU.items.map(f=>f.embryologist).filter(Boolean))].sort();
  const branches=mine?[...new Set(FU.items.map(f=>f.region||'').filter(Boolean))].sort():[];
  const useBranchFilter=mine&&branches.length>1;
@@ -305,7 +305,7 @@ function dashHtml(){
  const furtherCard=(k,label)=>{const g=w=>rows.filter(r=>(r.tests?.[k]?.where||'')===w).length,an=g('Anderson'),ot=g('Other lab'),nd=g('Not done'),nr=rows.length-an-ot-nd,labs={};rows.forEach(r=>{const t=r.tests?.[k];if(t?.where==='Other lab'&&t.lab)labs[t.lab]=(labs[t.lab]||0)+1});
   const seg=[[an,'#0a7180','Done at Anderson'],[ot,'#e08a1e','Done at other labs'],[nd,'#9aa6a0','Not done']],done=an+ot,tot=an+ot+nd;
   return `<article class="db-card db-further"><h3>${label} <small>after PGT-A</small></h3>${tileGrid(seg,tot)}<p class="dn-wait"><b>${nr}</b> of ${rows.length} embryos not recorded yet.</p>${Object.keys(labs).length?`<p class="db-labs">Other labs: ${Object.entries(labs).sort((a,b)=>b[1]-a[1]).map(([l,n])=>`<b>${esc(l)}</b> (${n})`).join(', ')}</p>`:''}</article>`};
- const isEmb=currentUser&&currentUser.role==='embryologist';
+ const isEmb=currentUser&&currentUser.role==='client';
  const P=(n,d)=>d?Math.round(n/d*100):null;
  const byM=new Map();rows.forEach(r=>{const m=r.f.month||'';if(!/^\d{4}-\d{2}$/.test(m))return;const x=byM.get(m)||{m,n:0,tr:0,im:0,cp:0,lb:0,st:{}};x.n++;if(TRANSFERRED.includes(r.status)){x.tr++;x.st[r.status]=(x.st[r.status]||0)+1}if(IMPLANTED.includes(r.status))x.im++;if(CLINICAL.includes(r.status))x.cp++;if(r.status==='Live birth')x.lb++;byM.set(m,x)});
  const ms=[...byM.values()].sort((x,y)=>x.m.localeCompare(y.m));
