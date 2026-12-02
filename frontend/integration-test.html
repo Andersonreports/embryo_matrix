@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IT API Console</title>
+<style>
+  :root{--bg:#0f1b1a;--card:#13302c;--line:#1f4a43;--ink:#eaf5f2;--mut:#9fc3bb;--ok:#2ea36b;--bad:#e2574c;--warn:#d9a441;--accent:#1f8f7e}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif;padding:24px;max-width:1100px}
+  h1{font-size:22px;margin:0 0 4px}
+  .sub{color:var(--mut);margin:0 0 16px}
+  .bar{display:flex;gap:10px;align-items:center;margin-bottom:16px;flex-wrap:wrap}
+  button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer;font-size:14px}
+  button.sec{background:transparent;border:1px solid var(--line);color:var(--ink)}
+  button.run{padding:5px 12px}
+  .grp{margin:20px 0 8px;color:var(--mut);font-size:12px;letter-spacing:.08em;text-transform:uppercase}
+  .row{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:8px}
+  .row-top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .name{font-weight:600;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13.5px}
+  .tag{font-size:10.5px;font-weight:700;padding:2px 6px;border-radius:5px;border:1px solid var(--line);color:var(--mut)}
+  .tag.w{color:var(--warn);border-color:var(--warn)}
+  .what{color:var(--mut);font-size:13px}
+  .pill{margin-left:auto;font-weight:700;font-size:13px;white-space:nowrap;display:flex;align-items:center;gap:8px}
+  .pill small{font-weight:500;color:var(--mut)}
+  .ok{color:var(--ok)} .bad{color:var(--bad)} .warn{color:var(--warn)} .run-c{color:var(--mut)}
+  .fields{display:flex;gap:8px;flex-wrap:wrap;margin-top:9px}
+  .fields label{font-size:11px;color:var(--mut);display:flex;flex-direction:column;gap:3px}
+  .fields input{background:#0c1716;border:1px solid var(--line);border-radius:6px;color:var(--ink);padding:6px 8px;font-size:13px;min-width:150px}
+  .fields textarea{background:#0c1716;border:1px solid var(--line);border-radius:6px;color:var(--ink);padding:6px 8px;font:12px ui-monospace,monospace;width:100%;min-height:92px}
+  .detail{margin-top:8px;background:#0c1716;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;color:#cfe6e0;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto;display:none}
+  .detail.show{display:block}
+  .spin{display:inline-block;width:13px;height:13px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:s .8s linear infinite}
+  @keyframes s{to{transform:rotate(360deg)}}
+  .legend{color:var(--mut);font-size:12.5px;margin-top:18px;border-top:1px solid var(--line);padding-top:12px}
+  a{color:var(--accent)}
+</style>
+</head>
+<body>
+  <h1>IT API Console</h1>
+  <p class="sub">Talks <b>only</b> to IT's API (<span id="base">integration.andrsn.in</span>) — no Google Sheet, no CSV. Every endpoint is here; press <b>Run</b> to see exactly what it returns right now. Reads run automatically; writes &amp; login need a click (they have side effects).</p>
+  <div class="bar">
+    <button id="runReads">▶ Run all reads</button>
+    <button class="sec" id="toggle">Show responses</button>
+    <span id="summary" class="sub" style="margin:0"></span>
+  </div>
+  <div id="list"></div>
+  <p class="legend">⏱ <b>Spins ~25s then errors</b> = the endpoint never replies (broken on IT's side). <b>Instant reply</b>, even an error, = it's alive. <span class="warn">Write/login rows are not auto-run</span> — they create rows or send OTP emails on IT's side.</p>
+
+<script>
+const F_CLIENT = [
+  {k:"username", v:"Merlin"}, {k:"email", v:"merlinestherj96@gmail.com"}, {k:"client_name", v:"NOVA IVF FERTILITY"}
+];
+const TESTS = [
+  {grp:"Connection", name:"status", what:"Are we connected to IT?", url:"/api/integration/status", method:"GET", read:true},
+
+  {grp:"Batch creation · WGA", name:"get_batches_data", what:"List WGA batches already created", url:"/api/integration/batches", method:"GET", read:true},
+  {grp:"Batch creation · WGA", name:"get_nipgs_sample_data_without_wga", what:"Samples still needing WGA (pick-list)", url:"/api/integration/samples/without-wga", method:"POST", read:true, fields:F_CLIENT},
+  {grp:"Batch creation · WGA", name:"add_batch_data", what:"Save a new WGA batch", url:"/api/integration/add-batch", method:"POST", write:true,
+     json:{wga_batch_no:"ZZTEST-WGA", instrument_id:1, instrument_name:"Illumina", prepared_by:"John", checked_by:"David", lot_no:"LOT001", manufacturer:"Thermo Fisher", expiry_date:"2027-12-21", quantity_used:"2 ml", kit:"WGA Kit", remarks:"console test - safe to delete", patient_name:"ZZ CONSOLE TEST", biopsy_date:"2026-11-15", received_date:"2026-11-16", embryo_tag:"ZZTEST-EMB", dna_concentration:"25 ng/ul", sample_type:"Biopsy", index:1, purified_wga_concentration:"30 ng/ul", created_by:"Console", created_at:"2026-11-28 11:00:00", last_updated_by:"Console", last_updated_at:"2026-11-28 11:00:00"}},
+
+  {grp:"Batch creation · Sequencing", name:"get_sequence_data", what:"List sequencing batches already created", url:"/api/integration/sequence", method:"GET", read:true},
+  {grp:"Batch creation · Sequencing", name:"get_nipgs_sample_data_without_sequence", what:"Samples still needing sequencing (pick-list)", url:"/api/integration/samples/without-sequence", method:"POST", read:true, fields:F_CLIENT},
+  {grp:"Batch creation · Sequencing", name:"add_sequence_data", what:"Save a new sequencing batch", url:"/api/integration/add-sequence", method:"POST", write:true,
+     json:{run_id:"ZZTEST-RUN", run_date:"2026-11-18", instrument_id:1, sequence_platform:"Illumina", sequence_date:"2026-11-19", prepared_by:"John", checked_by:"David", lot_no:"LOT001", manufacturer:"Thermo Fisher", expiry_date:"2027-12-21", operator:"Robert", quantity_used:"2 ml", kit:"Sequencing Kit", remarks:"console test - safe to delete", patient_name:"ZZ CONSOLE TEST", received_date:"2026-11-16", embryo_tag:"ZZTEST-EMB", dna_concentration:"25 ng/ul", volume:"10 ul", pool_number:1, index:1, i5:"ATCGATCG", i7:"GCTAGCTA", created_by:"Console", created_at:"2026-11-28 11:00:00", last_updated_by:"Console", last_updated_at:"2026-11-28 11:00:00"}},
+
+  {grp:"Registry · PGS", name:"get_nipgs_sample_data", what:"Read all PGS/NIPGS embryo rows (powers the registry)", url:"/api/integration/nipgs-samples", method:"POST", read:true},
+
+  {grp:"Users / Reports", name:"get_embryo_matrix_users_list", what:"List all users", url:"/api/integration/users", method:"GET", read:true},
+  {grp:"Users / Reports", name:"get_embryologist_data", what:"List embryologists", url:"/api/integration/embryologists", method:"GET", read:true, query:F_CLIENT},
+  {grp:"Users / Reports", name:"get_genetics_file_viewer", what:"Open a report PDF", url:"/api/integration/file", method:"GET", read:true, wantBlob:true, query:[{k:"file", v:"genetics-file/2026-11-19/report.pdf"}]},
+
+  {grp:"Login / OTP", name:"login_user", what:"Client login (password check)", url:"/api/integration/login", method:"POST", write:true, sideEffect:"may send an OTP email",
+     fields:[{k:"username",v:"Merlin"},{k:"email",v:"merlinestherj96@gmail.com"},{k:"password",v:""}]},
+  {grp:"Login / OTP", name:"verify_user", what:"Send a login OTP", url:"/api/integration/verify-user", method:"POST", write:true, sideEffect:"sends an OTP email",
+     fields:[{k:"username",v:"Merlin"},{k:"email",v:"merlinestherj96@gmail.com"}]},
+  {grp:"Login / OTP", name:"verify_otp_user", what:"Check an OTP code", url:"/api/integration/verify-otp", method:"POST", write:true,
+     fields:[{k:"username",v:"Merlin"},{k:"email",v:"merlinestherj96@gmail.com"},{k:"otp",v:""},{k:"hash",v:""}]},
+];
+
+let showDetail = false;
+const listEl = document.getElementById("list");
+
+function render(){
+  listEl.innerHTML = ""; let lastGrp = null;
+  TESTS.forEach((t,i)=>{
+    if(t.grp!==lastGrp){ lastGrp=t.grp; const g=document.createElement("div"); g.className="grp"; g.textContent=t.grp; listEl.appendChild(g); }
+    const row=document.createElement("div"); row.className="row";
+    const tag = t.noEndpoint ? "" : t.write ? `<span class="tag w">WRITE</span>` : `<span class="tag">READ</span>`;
+    let fieldsHtml = "";
+    const inputs = t.fields || t.query || null;
+    if(inputs){ fieldsHtml = `<div class="fields">`+inputs.map((f,fi)=>`<label>${f.k}<input id="f${i}_${fi}" value="${f.v.replace(/"/g,'&quot;')}"></label>`).join("")+`</div>`; }
+    if(t.json){ fieldsHtml = `<div class="fields"><textarea id="j${i}">${JSON.stringify(t.json,null,1)}</textarea></div>`; }
+    row.innerHTML = `<div class="row-top">
+        ${tag}<span class="name">${t.name}</span><span class="what">— ${t.what}${t.sideEffect?` <span class="warn">(${t.sideEffect})</span>`:""}</span>
+        <span class="pill">${t.noEndpoint?'':`<button class="run sec" data-i="${i}">Run</button>`}<span class="run-c" id="pill${i}">${t.noEndpoint?'<span class="bad">❌ not provided</span>':'idle'}</span></span>
+      </div>${fieldsHtml}<div class="detail" id="det${i}"></div>`;
+    listEl.appendChild(row);
+    if(t.noEndpoint) setDetail(i, t.noEndpoint);
+  });
+  listEl.querySelectorAll("button[data-i]").forEach(b=> b.onclick=()=>runOne(+b.dataset.i, true));
+}
+function setPill(i,cls,html){ const p=document.getElementById("pill"+i); if(p){p.className="run-c "+cls; p.innerHTML=html;} }
+function setDetail(i,text){ const d=document.getElementById("det"+i); if(d){ d.textContent=text; d.classList.toggle("show", showDetail && !!text);} }
+function readFields(i,arr){ const o={}; (arr||[]).forEach((f,fi)=>{ const el=document.getElementById(`f${i}_${fi}`); o[f.k]= el?el.value:f.v; }); return o; }
+
+async function runOne(i, manual){
+  const t = TESTS[i];
+  if(t.noEndpoint) return {ok:false};
+  if(t.write && manual){
+    const msg = t.sideEffect ? `This will call IT for real and ${t.sideEffect}. Continue?` : `This will WRITE a test row into IT's database. Continue?`;
+    if(!confirm(msg)) return {ok:false};
+  }
+  setPill(i,'run-c','<span class="spin"></span> testing…');
+  const t0=performance.now(); const ctrl=new AbortController(); const killer=setTimeout(()=>ctrl.abort(),60000);
+  try{
+    let url=t.url; const opt={method:t.method,signal:ctrl.signal,headers:{}};
+    if(t.query){ const q=readFields(i,t.query); url+="?"+Object.entries(q).map(([k,v])=>encodeURIComponent(k)+"="+encodeURIComponent(v)).join("&"); }
+    if(t.method==="POST"){ opt.headers["Content-Type"]="application/json";
+      opt.body = t.json ? (document.getElementById("j"+i)?.value || JSON.stringify(t.json)) : JSON.stringify(readFields(i,t.fields));
+    }
+    const r=await fetch(url,opt); const secs=((performance.now()-t0)/1000).toFixed(1); clearTimeout(killer);
+    if(t.wantBlob && r.ok){ const b=await r.blob(); setPill(i,'ok',`✅ fetched <small>${b.size} bytes · ${secs}s</small>`); setDetail(i,`HTTP ${r.status} · ${b.type||'file'} · ${b.size} bytes`); return {ok:true}; }
+    const text=await r.text(); let body; try{body=JSON.parse(text);}catch{body=text;}
+    if(r.ok){ const n=countRows(body);
+      setPill(i,'ok', n!=null?`✅ fetched <small>${n} rows · ${secs}s</small>`:`✅ responded <small>${secs}s</small>`); setDetail(i,pretty(body)); return {ok:true};
+    }else{ setPill(i,'bad',`❌ HTTP ${r.status} <small>${secs}s</small>`); setDetail(i, typeof body==="string"?body:pretty(body)); return {ok:false}; }
+  }catch(e){ const secs=((performance.now()-t0)/1000).toFixed(1); clearTimeout(killer);
+    setPill(i,'bad',`❌ no response <small>${secs}s (timed out)</small>`);
+    setDetail(i,"The request never got a reply — the endpoint hung and timed out. Broken on IT's server."); return {ok:false};
+  }
+}
+function countRows(b){ if(Array.isArray(b))return b.length; if(b&&typeof b==="object"){for(const k of ["dataresponse","data","users","result","rows","records"]){if(Array.isArray(b[k]))return b[k].length;}} return null; }
+function pretty(b){ try{return JSON.stringify(b,null,2).slice(0,3000);}catch{return String(b).slice(0,3000);} }
+
+async function runReads(){
+  document.getElementById("summary").textContent="running reads…";
+  const idx=TESTS.map((t,i)=>({t,i})).filter(x=>x.t.read);
+  const res=await Promise.all(idx.map(x=>runOne(x.i,false)));
+  const ok=res.filter(r=>r&&r.ok).length;
+  document.getElementById("summary").innerHTML=`reads: <b class="ok">${ok} working</b> · <b class="bad">${res.length-ok} broken</b> <small>(writes/login not auto-run)</small>`;
+}
+document.getElementById("runReads").onclick=runReads;
+document.getElementById("toggle").onclick=()=>{ showDetail=!showDetail; document.getElementById("toggle").textContent=showDetail?"Hide responses":"Show responses"; TESTS.forEach((t,i)=>setDetail(i, document.getElementById("det"+i)?.textContent||"")); };
+render(); runReads();
+</script>
+</body>
+</html>

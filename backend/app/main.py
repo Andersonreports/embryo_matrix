@@ -623,6 +623,7 @@ def _build_pgs_rows(rows: list) -> list:
     out = []
     for r in rows:
         out.append({
+            "_it_id":                r.get("id"),           # IT's row PK — used by update_nipgs_sample_data
             "sample id":             r.get("sample_id") or "",
             "patient name":          r.get("patient_name") or "",
             "embryo name":           r.get("embryo_tag") or r.get("embryo_name") or "",
@@ -2526,6 +2527,11 @@ def integration_status(request: Request):
                      else "service-credentials" if (settings.integration_username and settings.integration_password)
                      else "none")}
 
+@app.post("/api/integration/nipgs-samples")
+def integration_nipgs_samples(request: Request):
+    _require_lab_user(request)
+    return _integration_call(integration_client.get_nipgs_sample_data)
+
 @app.get("/api/integration/batches")
 def integration_batches(request: Request):
     _require_lab_user(request)
@@ -2559,12 +2565,14 @@ def integration_samples_without_sequence(request: Request, payload: dict = None)
 @app.post("/api/integration/update-nipgs-sample")
 def integration_update_nipgs_sample(payload: dict, request: Request):
     """Update follow-up / outcome fields on a NIPGS sample row.
-    Body: { sample_id, followup_contact, followup_phone_email, followup_state,
+    Body: { id (IT row PK), followup_contact, followup_phone_email, followup_state,
             followup_note, current_outcome, current_outcome_date, ... }
     last_updated_by and last_updated_at are injected from the logged-in user."""
     _require_lab_user(request)
     user = request.state.user
     data = dict(payload or {})
+    if "id" not in data:
+        raise HTTPException(400, "id (IT row primary key) is required to update a sample")
     data["last_updated_by"] = user.get("username") or ""
     from datetime import datetime as _dt
     data["last_updated_at"] = _dt.utcnow().strftime("%Y-%m-%d %H:%M:%S")
