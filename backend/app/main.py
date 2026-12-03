@@ -2642,6 +2642,19 @@ def integration_embryologists(request: Request, username: str = "", email: str =
     _require_user_admin(request)
     return _integration_call(integration_client.get_embryologist_data, username, email, client_name)
 
+@app.get("/api/embryologist-names")
+def embryologist_names(request: Request):
+    """Return sorted unique embryologist names from IT's PGS data, for the Add User autocomplete."""
+    _require_user_admin(request)
+    rows = _it_pgs_cached()
+    seen: dict = {}
+    for r in rows:
+        name = (r.get("embryologist name") or "").strip()
+        if name and name.lower() not in ("not assigned", "na", "n/a", ""):
+            seen[name] = seen.get(name, 0) + 1
+    names = sorted(seen.keys(), key=lambda n: (-seen[n], n))
+    return {"names": names}
+
 @app.get("/api/integration/file")
 def integration_file(request: Request, file: str):
     _require_lab_user(request)

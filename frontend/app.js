@@ -2730,15 +2730,14 @@ async function setupUsersView(){
   acInput.addEventListener('keydown',e=>{if(acBox.classList.contains('hidden'))return;if(e.key==='ArrowDown'){e.preventDefault();acMove(acActive+1)}else if(e.key==='ArrowUp'){e.preventDefault();acMove(acActive-1)}else if(e.key==='Enter'&&acActive>=0){e.preventDefault();acChoose(acActive)}else if(e.key==='Escape'){acBox.classList.add('hidden')}});
   acBox.addEventListener('mousedown',e=>{const b=e.target.closest('.nu-ac-item');if(!b)return;e.preventDefault();acChoose(+b.dataset.i)});
   acInput.addEventListener('blur',()=>setTimeout(()=>acBox.classList.add('hidden'),150));
-  // Embryologist name autocomplete: canonical names from loaded cases, with sample counts.
-  const embCounts=new Map();cases.forEach(c=>{const n=c.embryologist;if(n&&n!=='Not assigned')embCounts.set(n,(embCounts.get(n)||0)+c.samples)});
-  const embList=[...embCounts.entries()].sort((a,b)=>b[1]-a[1]).map(([n])=>n);
+  // Embryologist name autocomplete: names fetched from IT's real PGS data via backend.
+  let embList=[];fetch('/api/embryologist-names').then(r=>r.ok?r.json():null).then(d=>{if(d?.names)embList=d.names}).catch(()=>{});
   const sAcBox=$('#nuSheetAc'),sAcInput=$('#nuSheet');let sAcMatches=[],sAcActive=-1;
   const sAcHi=(name,q)=>{const b=name.toLowerCase(),i=b.indexOf(q);return i<0?escapeHtml(name):escapeHtml(name.slice(0,i))+'<mark>'+escapeHtml(name.slice(i,i+q.length))+'</mark>'+escapeHtml(name.slice(i+q.length))};
   const sAcRender=()=>{const q=sAcInput.value.trim().toLowerCase();sAcActive=-1;if(!q){sAcBox.classList.add('hidden');sAcBox.innerHTML='';sAcInput.setAttribute('aria-expanded','false');return}
    const pre=[],sub=[];for(const n of embList){const i=n.toLowerCase().indexOf(q);if(i===0)pre.push(n);else if(i>0)sub.push(n)}
    sAcMatches=[...pre,...sub].slice(0,10);
-   sAcBox.innerHTML=sAcMatches.length?sAcMatches.map((n,i)=>`<button type="button" class="nu-ac-item" data-i="${i}">${sAcHi(n,q)} <small class="nu-ac-count">${(embCounts.get(n)||0).toLocaleString()} embryos</small></button>`).join(''):'<div class="nu-ac-empty">No match — you can still type the full name</div>';
+   sAcBox.innerHTML=sAcMatches.length?sAcMatches.map((n,i)=>`<button type="button" class="nu-ac-item" data-i="${i}">${sAcHi(n,q)}</button>`).join(''):'<div class="nu-ac-empty">No match — you can still type the full name</div>';
    sAcBox.classList.remove('hidden');sAcInput.setAttribute('aria-expanded',sAcMatches.length?'true':'false')};
   const sAcChoose=i=>{const n=sAcMatches[i];if(!n)return;sAcInput.value=n;sAcBox.classList.add('hidden');sAcInput.setAttribute('aria-expanded','false')};
   const sAcMove=n=>{const items=[...sAcBox.querySelectorAll('.nu-ac-item')];if(!items.length)return;sAcActive=(n+items.length)%items.length;items.forEach((el,i)=>el.classList.toggle('active',i===sAcActive));items[sAcActive].scrollIntoView({block:'nearest'})};
