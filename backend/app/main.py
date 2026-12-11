@@ -1433,7 +1433,7 @@ NEW_SAMPLE_TO_IT = {
 }
 NEW_SAMPLE_OPTIONAL = {"center", "embryologist", "controlTag", "emptyTubes", "remarks"}
 
-def _new_sample_it_rows(values: dict, names: list, by: str = "Unknown") -> list:
+def _new_sample_it_rows(values: dict, names: list, by: str = "Unknown", for_bulk: bool = False) -> list:
     """One IT PGS-table row per embryo tag, in the shape insert_pgs_nipgs_sample_data_single /
     insert_bulk_pgs_nipgs_sample_data expect - this is the patient -> per-embryo-row expansion
     that both the single and bulk Add Sample endpoints share. created_by/created_at/last_updated_by/
@@ -1447,9 +1447,14 @@ def _new_sample_it_rows(values: dict, names: list, by: str = "Unknown") -> list:
             sample_data[it_field] = (v or None) if key in NEW_SAMPLE_OPTIONAL else v
         sample_data["embryo_name"] = tag
         sample_data["number_of_embryos"] = "1"
-        # IT's insert endpoint wants is_trfattached, not a trf_received date field - "Yes" in the form
-        # means a date was filled in; "No" leaves trfReceived blank.
-        sample_data["is_trfattached"] = "true" if values.get("trfReceived") else "false"
+        # IT's single-insert endpoint wants is_trfattached ("Yes" in the form means a date was
+        # filled in; "No" leaves trfReceived blank) - but confirmed with IT 2026-12-11: their
+        # pgs_nipgs_sample_list table has no such column, and the bulk endpoint does a raw
+        # multi-row INSERT with whatever keys we send, so this one field alone was sinking every
+        # bulk call ("column is_trfattached of relation pgs_nipgs_sample_list does not exist").
+        # Single-insert must tolerate/drop unknown keys some other way - omit it for bulk only.
+        if not for_bulk:
+            sample_data["is_trfattached"] = "true" if values.get("trfReceived") else "false"
         sample_data["created_by"] = by
         sample_data["created_at"] = now
         sample_data["last_updated_by"] = by
@@ -1525,7 +1530,7 @@ def _push_new_samples_bulk_to_it(entries: list, by: str = "Unknown") -> None:
     the local saves already succeeded."""
     if not integration_client.configured():
         return
-    rows = [row for values, names in entries for row in _new_sample_it_rows(values, names, by)]
+    rows = [row for values, names in entries for row in _new_sample_it_rows(values, names, by, for_bulk=True)]
     if not rows:
         return
     log = logging.getLogger(__name__)
