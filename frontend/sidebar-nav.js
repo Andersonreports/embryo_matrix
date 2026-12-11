@@ -13,7 +13,7 @@
  //   slow whoami (resolves after this script):  applyRoleAccess removes class + hides .nav-sub
  if(window._noSidebar)return;
  const _cr=(()=>{try{return sessionStorage.getItem('em-role')||''}catch{return ''}})();
- if(_cr==='embryologist')return;
+ if(_cr==='embryologist'||_cr==='client')return;
  document.body.classList.add('sidebar-nav');
  const nav=document.querySelector('.topnav'),topbar=document.querySelector('.topbar');
  if(!nav||!topbar||nav._hier)return;
