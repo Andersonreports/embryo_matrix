@@ -1486,56 +1486,22 @@ def _push_new_sample_to_it(values: dict, names: list, by: str = "Unknown") -> li
             results.append({"embryo": tag, "ok": False, "error": str(exc)[:300]})
     return results
 
-def _it_bulk_insert_chunk(rows: list, log) -> tuple[int, int]:
-    """Insert `rows` via one insert_bulk_pgs_nipgs_sample_data call. IT's bulk endpoint gives no
-    per-row detail on failure (seen live: HTTP 500 "Failed to insert data" for an entire 255-row
-    batch) - one bad row can sink the whole transaction. So on failure, bisect the chunk and retry
-    each half as its own bulk call, recursing until it succeeds or is down to one row. This keeps a
-    healthy batch to a single efficient call and only pays for extra calls (O(log n) of them) when
-    something in the batch is actually rejected - no row's fields (remarks included) are ever
-    altered. A single row that still fails bulk is tried once more via the per-row
-    insert_pgs_nipgs_sample_data_single endpoint (the one regular one-sample-at-a-time Add Sample
-    already uses successfully) as a last resort, since a handful of irreducible rows costs nothing
-    extra. Returns (ok_count, fail_count)."""
-    if not rows:
-        return 0, 0
-    try:
-        resp = integration_client.insert_bulk_pgs_nipgs_sample_data(rows)
-        if isinstance(resp, dict) and resp.get("success") is False:
-            raise integration_client.IntegrationError(json.dumps(resp))
-        log.info("IT bulk insert OK for %d row(s)", len(rows))
-        return len(rows), 0
-    except Exception as exc:
-        if len(rows) == 1:
-            row = rows[0]
-            try:
-                resp = integration_client.insert_pgs_nipgs_sample_data_single(row)
-                log.info("IT per-row fallback insert OK for sample=%s embryo=%s: %s",
-                         row.get("sample_id"), row.get("embryo_name"), json.dumps(resp))
-                return 1, 0
-            except Exception:
-                log.exception("IT insert FAILED (bulk and per-row) for sample=%s embryo=%s",
-                              row.get("sample_id"), row.get("embryo_name"))
-                return 0, 1
-        log.warning("IT bulk insert failed for %d row(s): %s - bisecting", len(rows), str(exc)[:300])
-        mid = len(rows) // 2
-        ok1, fail1 = _it_bulk_insert_chunk(rows[:mid], log)
-        ok2, fail2 = _it_bulk_insert_chunk(rows[mid:], log)
-        return ok1 + ok2, fail1 + fail2
-
 def _push_new_samples_bulk_to_it(entries: list, by: str = "Unknown") -> None:
-    """Best-effort: push every embryo row across every sample in the batch to IT via
-    _it_bulk_insert_chunk (one call when the batch is healthy, auto-bisecting only around whatever
-    actually fails). entries is a list of (values, names) pairs, one per sample added. Never raises;
-    the local saves already succeeded."""
+    """Best-effort: push every embryo row across every sample in the batch to IT in one single
+    insert_bulk_pgs_nipgs_sample_data call - one array, one request, never split or retried.
+    entries is a list of (values, names) pairs, one per sample added. Never raises; the local
+    saves already succeeded."""
     if not integration_client.configured():
         return
     rows = [row for values, names in entries for row in _new_sample_it_rows(values, names, by, for_bulk=True)]
     if not rows:
         return
     log = logging.getLogger(__name__)
-    ok_count, fail_count = _it_bulk_insert_chunk(rows, log)
-    log.info("IT bulk push finished: %d ok, %d failed (of %d total)", ok_count, fail_count, len(rows))
+    try:
+        resp = integration_client.insert_bulk_pgs_nipgs_sample_data(rows)
+        log.info("IT bulk insert response for %d row(s): %s", len(rows), json.dumps(resp))
+    except Exception:
+        log.exception("IT bulk insert failed for %d row(s)", len(rows))
 
 def _validate_new_sample(values: dict, names: list) -> str:
     """Returns an error message, or '' when the fields for one Add Sample entry are all valid."""
