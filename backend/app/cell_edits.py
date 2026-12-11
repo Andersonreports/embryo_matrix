@@ -11,7 +11,19 @@ import openpyxl
 EDITABLE_COLUMNS = {"dna conc unpurified", "dna conc purified", "karyotype", "pgt result",
                     # Report released date (NGS report date) - set from the registry by result editors
                     # and by the Reporting person role. Saved per submission (embryo left blank).
-                    "ngs report"}
+                    "ngs report",
+                    # IT's update_nipgs_sample_data (by row id) now accepts every one of these
+                    # columns too, confirmed 2026-12-11 - widened from the original 4/5 to match.
+                    "embryo grade", "conclusion", "qc", "gender", "sex chromosome", "autosomes",
+                    "karyotype normal wf", "mapd", "mtcopy", "unique reads", "bincv", "cnvmergecv", "cnvpq",
+                    "test name", "center name", "location", "age", "embryologist name",
+                    "date of biopsy", "date sample received", "received by", "box number", "remarks",
+                    "wga done on", "wga done by", "wga storage box", "kit detail", "seq platform", "seq date",
+                    "attune upload", "report date", "report tentative date",
+                    "transferred on", "transferred by", "transfer details",
+                    # Identity/lookup columns - riskier (used to match a row to IT and to past
+                    # edits) but opened on request 2026-12-11.
+                    "sample id", "patient name", "embryo name", "embryo tag", "run id", "month", "report status"}
 
 EDITS_PATH = Path(__file__).parent / "data" / "cell_edits.xlsx"
 _HEADERS = ["Sample ID", "Embryo", "Column", "Value", "Edited By", "Edited At"]

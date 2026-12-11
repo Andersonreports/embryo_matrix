@@ -1,11 +1,14 @@
 import asyncio
+import base64
 import html
+import io
 import json
 import logging
 import re
 import secrets
 import threading
 import time
+import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,8 +21,8 @@ from sqlalchemy import func
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
 from .placement import Placement, safe as _safe_name
-from .models import Lab, PatientCase, EmbryoSample, PGTTest, KVStore, CaseImage, ProtocolDocument, ActivityLog, TrfSubmission, SampleTrf, CaseRunAssignment, User, Followup, EmbryoOutcome, OutcomeHistory, SampleRemark
-from .schemas import LabCreate, CaseCreate, SampleCreate, TestCreate, KVValue, CellEditIn, NewSampleIn
+from .models import KVStore, CaseImage, ProtocolDocument, ActivityLog, TrfSubmission, SampleTrf, CaseRunAssignment, Followup, EmbryoOutcome, OutcomeHistory, SampleRemark
+from .schemas import KVValue, CellEditIn, NewSampleIn
 from .sheet_sync import parse_sources, sync_sources
 from . import result_columns
 from . import auth, batches, cell_edits, edits_sheet, mailer, new_samples, storage, trf_fill, trf_pdf, userstore
@@ -32,6 +35,10 @@ import mimetypes
 Base.metadata.create_all(bind=engine)
 
 from .migrations import run as _run_migrations
+_LOG_DIR = Path(__file__).parent.parent / "logs"
+_LOG_DIR.mkdir(exist_ok=True)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+                     handlers=[logging.StreamHandler(), logging.FileHandler(_LOG_DIR / "app.log")])
 _run_migrations()
 # Logins live in two separate databases (clients -> PostgreSQL, team -> MySQL); create their tables.
 userstore.init()
@@ -73,11 +80,20 @@ def serve_upload(path: str):
     with no client-side unzip step required. Old, pre-compression files (no
     .gz) are served as-is."""
     full = (UPLOADS / path).resolve()
-    if UPLOADS.resolve() not in full.parents or not full.is_file():
+    if UPLOADS.resolve() not in full.parents:
         raise HTTPException(404, "Not found")
-    data = storage.read_decompressed(full)
     guess_name = path[:-3] if path.endswith(".gz") else path
     content_type = mimetypes.guess_type(guess_name)[0] or "application/octet-stream"
+    if not full.is_file():
+        # Not on local disk - a result file logged in result_excel_files at upload time can still
+        # be fetched from IT's genetics file store (see _fetch_result_file_bytes_from_it); every
+        # other upload kind has no such row, so this is a no-op 404 for them, same as before.
+        data = _fetch_result_file_bytes_from_it(path)
+        if data is None:
+            raise HTTPException(404, "Not found")
+        return Response(content=data, media_type=content_type,
+                        headers={"Content-Disposition": f'inline; filename="{Path(guess_name).name}"'})
+    data = storage.read_decompressed(full)
     return Response(content=data, media_type=content_type,
                     headers={"Content-Disposition": f'inline; filename="{Path(guess_name).name}"'})
 
@@ -101,11 +117,10 @@ def log_activity(db: Session, action: str, detail: str = "", user: dict | None =
     db.commit()
 
 FULL_ACCESS_ROLES = {"admin", "senior_executive", "team_lead"}
-# Only these may edit an embryo's result/sheet cells and manage logins. Team leads see and upload
-# everything but cannot change results.
+# Only these may edit an embryo's result/sheet cells and manage logins.
 RESULT_EDIT_ROLES = {"admin", "senior_executive", "team_lead"}
-# Who may approve uploaded results for release to clients.
-RESULT_APPROVE_ROLES = {"admin", "senior_executive"}
+# Who may approve uploaded results for release to clients (and fix a wrong value before approving it).
+RESULT_APPROVE_ROLES = {"admin", "senior_executive", "team_lead"}
 USER_ADMIN_ROLES = {"admin", "senior_executive"}
 ALL_ROLES = ["admin", "senior_executive", "team_lead", "member", "coordinator", "reporting_person", "client", "embryologist"]
 # The report released date column (NGS report date). The reporting_person role may edit ONLY this
@@ -117,6 +132,9 @@ REPORT_DATE_ROLES = {"reporting_person"}
 _ROLE_RULES = {
     "member": [
         ("GET", r"/api/(store/.+|cases|cases/[^/]+/images|images|case-runs|dashboard|cell-edits|edits-sheet|result-file-months|sync-sheet/status|sample-remarks)"),
+        # Embryo photos / CNV charts have no local copy (S3-only) - the browser fetches their
+        # bytes straight from this proxy, so it must be reachable here too, not just the listing.
+        ("GET", r"/api/integration/file"),
         ("GET", r"/uploads/.+"), ("POST", r"/api/sync-sheet"), ("POST", r"/api/cases/[^/]+/images"),
         ("GET", r"/api/batches(/[^/]+/xlsx)?"), ("POST", r"/api/batches(/results)?"), ("DELETE", r"/api/batches/[^/]+"),
         # Files the clinic signs on paper arrive at the lab as a hard copy, so staff file the
@@ -129,12 +147,14 @@ _ROLE_RULES = {
     # Coordinator: read-only home page (same data the member role can read).
     "coordinator": [
         ("GET", r"/api/(store/.+|cases|cases/[^/]+/images|images|case-runs|dashboard|cell-edits|edits-sheet|result-file-months|sync-sheet/status|sample-remarks)"),
+        ("GET", r"/api/integration/file"),
         ("GET", r"/uploads/.+"), ("POST", r"/api/sync-sheet"),
     ],
     # Reporting person: Run status tabs + Report preparation (pgta tool). May set the report
     # released date via cell-edits (the endpoint column-gates it to "ngs report"); read-only elsewhere.
     "reporting_person": [
         ("GET", r"/api/(store/.+|cases|cases/[^/]+/images|images|case-runs|dashboard|cell-edits|edits-sheet|result-files|result-file-months|sync-sheet/status|sample-remarks)"),
+        ("GET", r"/api/integration/file"),
         ("GET", r"/uploads/.+"), ("POST", r"/api/sync-sheet"),
         ("POST", r"/api/cell-edits"), ("DELETE", r"/api/cell-edits"),
         ("GET", r"/api/pgta/.+"), ("POST", r"/api/pgta/.+"),
@@ -148,7 +168,9 @@ _ROLE_RULES = {
         ("GET",  r"/api/followups"), ("POST", r"/api/followups/save"), ("GET", r"/api/my-embryos"),
         ("GET",  r"/api/my-trfs"), ("GET", r"/api/trf/\d+/signed"),
         ("POST", r"/api/new-samples(/trf)?"),
-        ("GET",  r"/api/cases/[^/]+/images"), ("GET", r"/uploads/.+"),
+        # Embryo photos / CNV charts have no local copy (S3-only) - the browser fetches their
+        # bytes straight from this proxy, so it must be reachable here too, not just the listing.
+        ("GET",  r"/api/cases/[^/]+/images"), ("GET", r"/uploads/.+"), ("GET", r"/api/integration/file"),
     ],
     "embryologist": [
         ("GET",  r"/api/store/.+"),
@@ -156,7 +178,7 @@ _ROLE_RULES = {
         ("GET",  r"/api/followups"), ("POST", r"/api/followups/save"), ("GET", r"/api/my-embryos"),
         ("GET",  r"/api/my-trfs"), ("GET", r"/api/trf/\d+/signed"),
         ("POST", r"/api/new-samples(/trf)?"),
-        ("GET",  r"/api/cases/[^/]+/images"), ("GET", r"/uploads/.+"),
+        ("GET",  r"/api/cases/[^/]+/images"), ("GET", r"/uploads/.+"), ("GET", r"/api/integration/file"),
     ],
 }
 # Logging in must always be reachable, whatever role a STALE cookie in the browser belongs to.
@@ -471,43 +493,6 @@ def activity_log(limit: int = 1000, db: Session = Depends(get_db)):
     events = [{"id": r.id, "at": _iso_utc(r.at), "username": r.username, "role": r.role, "action": r.action, "detail": r.detail} for r in rows]
     return {"users": users, "events": events}
 
-@app.post("/api/labs")
-def create_lab(data: LabCreate, db: Session = Depends(get_db)):
-    obj = Lab(**data.model_dump()); db.add(obj); db.commit(); db.refresh(obj)
-    return {"id": obj.id, "code": obj.code, "name": obj.name}
-
-@app.get("/api/labs")
-def labs(db: Session = Depends(get_db)):
-    return [{"id": x.id, "code": x.code, "name": x.name} for x in db.query(Lab).all()]
-
-@app.post("/api/cases")
-def create_case(data: CaseCreate, db: Session = Depends(get_db)):
-    obj = PatientCase(**data.model_dump()); db.add(obj); db.commit(); db.refresh(obj)
-    return {"id": obj.id, "case_code": obj.case_code, "status": obj.status}
-
-@app.get("/api/cases")
-def cases(db: Session = Depends(get_db)):
-    return [{"id": x.id, "case_code": x.case_code, "patient_ref": x.patient_ref, "lab_id": x.lab_id, "status": x.status} for x in db.query(PatientCase).all()]
-
-@app.post("/api/samples")
-def create_sample(data: SampleCreate, db: Session = Depends(get_db)):
-    obj = EmbryoSample(**data.model_dump()); db.add(obj); db.commit(); db.refresh(obj)
-    return {"id": obj.id, "sample_code": obj.sample_code, "status": obj.status}
-
-@app.post("/api/tests")
-def create_test(data: TestCreate, db: Session = Depends(get_db)):
-    obj = PGTTest(**data.model_dump()); db.add(obj); db.commit(); db.refresh(obj)
-    return {"id": obj.id, "test_type": obj.test_type, "result_status": obj.result_status}
-
-@app.get("/api/dashboard")
-def dashboard(db: Session = Depends(get_db)):
-    return {
-        "labs": db.query(func.count(Lab.id)).scalar(),
-        "cases": db.query(func.count(PatientCase.id)).scalar(),
-        "samples": db.query(func.count(EmbryoSample.id)).scalar(),
-        "tests": db.query(func.count(PGTTest.id)).scalar(),
-    }
-
 # --- Frontend persistence: replaces the EmbryoMatrix UI's localStorage with real server storage ---
 
 # Registry/batch stores that are fed by the Google Sheet. When SHEET_ENABLED=false these read as
@@ -523,7 +508,8 @@ SHEET_FED_KEYS = {"embryomatrix-imported-cases", "embryomatrix-sequencing-runs",
 # ---------------------------------------------------------------------------
 _it_batch_cache: dict = {}   # "wga"|"seq" -> {"data": list, "at": float}
 _it_pgs_cache:   dict = {}   # "pgs"      -> {"data": list, "at": float}
-_IT_BATCH_TTL = 300           # 5 minutes
+_IT_BATCH_TTL = 30            # 30 seconds - short enough that a batch just pushed to IT shows up quickly
+_IT_PGS_TTL = 300              # 5 minutes - Embryo Registry's 15k+ rows; short TTLs make it slow to load
 
 def _iso_to_dmy(dt: str) -> str:
     """'2027-12-20T18:30:00.000Z' or '2027-12-20' → '20.12.2027' (batch-sheet date format)."""
@@ -636,16 +622,58 @@ def _group_seq(rows: list) -> list:
         })
     return list(groups.values())
 
+def _wga_conc_lookup() -> dict:
+    """(clean patient, clean embryo tag) -> (dna conc unpurified, dna conc purified), read from the
+    WGA Batch Record (IT) - the actual source of these readings; the PGS table's own dna_conc_* fields
+    are usually blank. Skipped when a patient+embryo combination matches more than one WGA row (two
+    patients can share a name - same caution as _it_row_for_key)."""
+    buckets: dict = {}
+    for batch in _it_batches_cached("wga"):
+        for s in batch.get("samples", []):
+            key = (_clean_id(s.get("patient")), _clean_id(s.get("embryo")))
+            if key[0] and key[1]:
+                buckets.setdefault(key, []).append(s)
+    return {key: (rows[0].get("dnaConc") or "", rows[0].get("purified") or "")
+            for key, rows in buckets.items() if len(rows) == 1}
+
+def _seq_run_lookup() -> dict:
+    """(clean patient, clean embryo tag) -> run_id, read from the Sequencing Batch Record (IT). Most PGS
+    rows carry the literal placeholder "RUNID-PENDING" left by the original CSV migration (the join to a
+    run only succeeded for samples whose result-file name/date lined up); this is the real source of the
+    run assignment, used instead whenever the PGS row's own run_id is missing/pending. Skipped when a
+    patient+embryo combination matches more than one run (two patients can share a name, or a re-biopsy
+    was re-sequenced - same caution as _it_row_for_key)."""
+    buckets: dict = {}
+    for run in _it_batches_cached("seq"):
+        for s in run.get("samples", []):
+            key = (_clean_id(s.get("patient")), _clean_id(s.get("embryo")))
+            if key[0] and key[1]:
+                buckets.setdefault(key, set()).add(run.get("runId") or "")
+    return {key: next(iter(ids)) for key, ids in buckets.items() if len(ids) == 1}
+
 def _build_pgs_rows(rows: list) -> list:
     """Map IT pgs_nipgs_sample_list rows to the lowercase space-separated field dict
     the frontend's field() helper reads from each registry row."""
+    wga = _wga_conc_lookup()
+    seq_runs = _seq_run_lookup()
     out = []
     for r in rows:
+        key = (_clean_id(r.get("patient_name")), _clean_id(r.get("embryo_tag") or r.get("embryo_name")))
+        conc = wga.get(key)
+        run_id = r.get("run_id") or ""
+        if not run_id or "PENDING" in run_id.upper():
+            run_id = seq_runs.get(key) or run_id
+        month = r.get("month") or ""
+        if not month or month.strip().lower() == "pending":
+            recv = r.get("received_date") or ""
+            if len(recv) >= 7 and recv[4] == "-":
+                month = recv[:7]
         out.append({
             "_it_id":                r.get("id"),           # IT's row PK — used by update_nipgs_sample_data
             "sample id":             r.get("sample_id") or "",
             "patient name":          r.get("patient_name") or "",
             "embryo name":           r.get("embryo_tag") or r.get("embryo_name") or "",
+            "embryo tag":            r.get("embryo_tag") or "",  # IT's dedicated embryo_tag field, added 2026-11-27, shown alongside "embryo name" for cross-check
             "number of embryos":     "1",  # each IT row is one embryo
             "test name":             r.get("test_name") or "",
             "center name":           r.get("center_name") or "",
@@ -657,21 +685,21 @@ def _build_pgs_rows(rows: list) -> list:
             "received by":           r.get("received_by") or "",
             "box number":            r.get("box_number") or "",
             "remarks":               r.get("remarks") or "",
-            "dna conc unpurified":   str(r.get("dna_conc_unpurified") or ""),
-            "dna conc purified":     str(r.get("dna_conc_purified") or ""),
+            "dna conc unpurified":   (conc[0] if conc and conc[0] else str(r.get("dna_conc_unpurified") or "")),
+            "dna conc purified":     (conc[1] if conc and conc[1] else str(r.get("dna_conc_purified") or "")),
             "wga done on":           _iso_to_dmy_dash(r.get("wga_done_on") or ""),
             "wga done by":           r.get("wga_done_by") or "",
             "wga storage box":       r.get("wga_storage_box") or "",
             "kit detail":            r.get("kit_detail") or "",
             "seq platform":          r.get("sequence_platform") or "",
             "seq date":              _iso_to_dmy_dash(r.get("sequence_date") or ""),
-            "run id":                r.get("run_id") or "",
+            "run id":                run_id,
             "ngs report":            _iso_to_dmy_dash(r.get("ngs_report") or ""),
             "attune upload":         _iso_to_dmy_dash(r.get("attune_upload") or ""),
             "report date":           _iso_to_dmy_dash(r.get("report_date") or ""),
             "report tentative date": _iso_to_dmy_dash(r.get("report_tentative_date") or ""),
             "report status":         r.get("report_status") or "",
-            "month":                 r.get("month") or "",
+            "month":                 month,
             "transferred on":        _iso_to_dmy_dash(r.get("transferred_on") or ""),
             "transferred by":        r.get("transferred_by") or "",
             "transfer details":      r.get("transferred_details") or "",
@@ -692,10 +720,11 @@ def _build_pgs_rows(rows: list) -> list:
         })
     return out
 
-def _it_pgs_cached() -> list:
-    """Return IT PGS registry rows, from cache or fresh API call."""
+def _it_pgs_cached(force: bool = False) -> list:
+    """Return IT PGS registry rows, from cache or fresh API call. force=True always refetches -
+    used right after writing a new PGS row this same request needs to read straight back."""
     cached = _it_pgs_cache.get("pgs")
-    if cached and (time.time() - cached["at"]) < _IT_BATCH_TTL:
+    if not force and cached and (time.time() - cached["at"]) < _IT_PGS_TTL:
         return cached["data"]
     try:
         resp = integration_client.get_nipgs_sample_data()
@@ -816,6 +845,7 @@ def add_result_file(
     sampleNames: str = Form("[]"),
     columns: str = Form("[]"),
     rows: str = Form("{}"),
+    fields: str = Form("{}"),
     matched: int = Form(0),
     month: str = Form(""),
     file: UploadFile | None = File(None),
@@ -848,6 +878,10 @@ def add_result_file(
         # The result file's own columns and each embryo's row of values, for the Approve results page.
         "columns": [str(c)[:120] for c in (json.loads(columns) if columns else [])][:80],
         "rows": {str(k): [str(v)[:500] for v in (vals or [])][:80] for k, vals in (json.loads(rows) if rows else {}).items()},
+        # Normalised field values per embryo (qc/conclusion/karyotype/...), used to push the result to
+        # IT's PGS table once a team lead approves it — see _sync_result_to_it.
+        "fields": {str(k): {str(fk): str(fv)[:300] for fk, fv in (v or {}).items() if fv}
+                   for k, v in (json.loads(fields) if fields else {}).items()},
         # Results from this file reach client logins only once approved (embryo key -> {by, at}).
         "needsApproval": True,
         "approvals": {},
@@ -982,6 +1016,208 @@ def set_result_approvals(payload: KVValue, request: Request, db: Session = Depen
         db.expire_all()
         return _apply_approvals(db, request, user, want, approve)
 
+# Normalised result-field name (matches the keys resultPatchOf() in app.js stores) -> IT's raw PGS column.
+RESULT_FIELD_TO_IT = {
+    "qc": "qc",
+    "conclusion": "pgta_result",
+    "gender": "gender",
+    "karyotype mwf": "karyotype",
+    "karyotype normal wf": "karyotype_normal_wf",
+    "mtcopy": "mtcopy",
+    "uniquereads": "unique_reads",
+    "mapd": "mapd",
+    "bincv": "bincv",
+    "cnvmergecv": "cnvmergecv",
+    "cnvpq": "cnvpq",
+    "autosomes": "autosomes",
+    "sex": "sex_chromosome",
+    "embryo grade": "embryo_grade",
+}
+
+def _narrow_by_embryo_tag(cands: list, tag: str) -> list:
+    """cands narrowed to the ones matching embryo tag `tag`, or cands unchanged if nothing matches.
+    Many migrated rows carry the whole group's label in "embryo name" (e.g. "JP-1,2,3,4,5,6" on
+    every one of that patient's 6 rows) while the row's own distinct tag lives in the dedicated
+    "embryo tag" field instead - splitting "embryo name" alone makes every row in the group look
+    like a candidate for every tag. Try the exact, per-row "embryo tag" field first; only fall back
+    to splitting "embryo name" (for rows where "embryo tag" is blank) when that doesn't narrow."""
+    exact = [r for r in cands if r.get("embryo tag") and _clean_id(r.get("embryo tag")) == tag]
+    if exact:
+        return exact
+    narrowed = [r for r in cands
+                if tag in {_clean_id(t) for t in re.split(r"[,;/]+", str(r.get("embryo name") or ""))}]
+    return narrowed or cands
+
+def _it_row_for_key(rows: list, key: str):
+    """The single IT PGS row a result key ("patient|embryo tag|sample id", cleaned the same way as
+    cleanId() in app.js) identifies, or None if it can't be resolved to exactly one row."""
+    pat, tag, sid = ((key or "").split("|") + ["", "", ""])[:3]
+    if not pat:
+        return None
+    cands = [r for r in rows if _clean_id(r.get("patient name")) == pat]
+    if sid:
+        narrowed = [r for r in cands if _clean_id(r.get("sample id")) == sid]
+        if narrowed:
+            cands = narrowed
+    if tag and tag != "*":
+        cands = _narrow_by_embryo_tag(cands, tag)
+    return cands[0] if len(cands) == 1 else None
+
+def _it_id_for_case_embryo(case_code: str, embryo_label: str = ""):
+    """The IT PGS row (_it_id) a stored case image/chart belongs to, by sample id (case_code) and,
+    where given, embryo tag. None if integration isn't configured or it can't be resolved to one row."""
+    if not integration_client.configured():
+        return None
+    sid = _clean_id(case_code)
+    if not sid:
+        return None
+    cands = [r for r in _it_pgs_cached() if _clean_id(r.get("sample id")) == sid]
+    tag = _clean_id(embryo_label)
+    if tag:
+        cands = _narrow_by_embryo_tag(cands, tag)
+    return cands[0].get("_it_id") if len(cands) == 1 else None
+
+
+# IT's update_bulk_data rejects "" (HTTP 500 "Failed to insert data") for these numeric PGS
+# columns but accepts null; text columns accept "" fine. Discovered 2026-12-10 while blanking
+# confirmed-wrong results - see _diag_blank_wrong_results. Any payload built for update_bulk_data
+# must send null, never "", for a blank value in one of these.
+_NUMERIC_IT_FIELDS = {"mapd", "mtcopy", "unique_reads", "bincv", "cnvmergecv", "cnvpq"}
+
+def _it_blankable_value(it_field: str, value):
+    """value as IT's update_bulk_data will accept it: unchanged if non-blank, else null for a
+    numeric column and "" for a text column (never "" for a numeric column - see _NUMERIC_IT_FIELDS)."""
+    if value not in (None, ""):
+        return value
+    return None if it_field in _NUMERIC_IT_FIELDS else ""
+
+def _sync_result_to_it(f: dict, keys: set, username: str) -> None:
+    """Best-effort: push an approved result's QC/conclusion/karyotype/... fields to IT's
+    update_bulk_data in one call, each entry matched by patient_name + embryo_name (IT's own
+    update_nipgs_sample_data doesn't carry result fields at all - it's follow-up/outcome only).
+    Silently skips whatever it can't resolve; never raises."""
+    if not integration_client.configured():
+        return
+    fields_map = f.get("fields") or {}
+    if not fields_map:
+        logging.getLogger(__name__).warning(
+            "IT result sync skipped for file=%s: no 'fields' data on this result file at all", f.get("id"))
+        return
+    rows = _it_pgs_cached()
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    entries = []
+    for key in keys:
+        patch = fields_map.get(key) or {}
+        if not patch:
+            logging.getLogger(__name__).warning(
+                "IT result sync skipped for file=%s key=%s: no fields recorded for this key", f.get("id"), key)
+            continue
+        payload = {it_field: _it_blankable_value(it_field, patch[our_field])
+                   for our_field, it_field in RESULT_FIELD_TO_IT.items() if our_field in patch}
+        if not payload:
+            logging.getLogger(__name__).warning(
+                "IT result sync skipped for file=%s key=%s: none of its fields are mapped to an IT column "
+                "(raw fields=%s)", f.get("id"), key, json.dumps(patch))
+            continue
+        row = _it_row_for_key(rows, key)
+        if not row or not row.get("patient name") or not row.get("embryo name"):
+            cands = [r for r in rows if _clean_id(r.get("patient name")) == ((key or "").split("|") + [""])[0]]
+            logging.getLogger(__name__).warning(
+                "IT result sync skipped for file=%s key=%s: could not resolve to exactly one IT PGS row "
+                "(%d candidate(s) by patient name)", f.get("id"), key, len(cands))
+            continue
+        payload.update({
+            "patient_name": row["patient name"],
+            "embryo_name": row["embryo name"],
+            "last_updated_by": username,
+            "last_updated_at": now,
+        })
+        entries.append((key, payload))
+    if not entries:
+        return
+    try:
+        resp = integration_client.update_bulk_data([p for _, p in entries])
+        if not (isinstance(resp, dict) and resp.get("success", True)):
+            logging.getLogger(__name__).warning(
+                "IT result sync REJECTED for file=%s keys=%s payload=%s response=%s",
+                f.get("id"), [k for k, _ in entries], json.dumps([p for _, p in entries]), json.dumps(resp))
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "IT result sync failed for file=%s keys=%s", f.get("id"), [k for k, _ in entries])
+
+def _encrypted_path_from_upload_response(resp) -> str | None:
+    """IT's upload_genetics_result_file response carries back an encrypted/opaque path for the
+    file it just stored, to pass to get_genetics_file_viewer later - but the exact field name
+    hasn't been confirmed against a live response yet, so check the likely candidates and log
+    the raw shape once if none match, rather than silently logging nothing."""
+    if not isinstance(resp, dict):
+        return None
+    for key in ("encrypted_file_path", "encryptedFilePath", "encrypted_path", "file_path", "filePath", "path", "file"):
+        v = resp.get(key)
+        if isinstance(v, str) and v:
+            return v
+    data = resp.get("data") or resp.get("response")
+    if isinstance(data, dict):
+        return _encrypted_path_from_upload_response(data)
+    logging.getLogger(__name__).warning("upload_genetics_result_file response had no recognised path field: %r", resp)
+    return None
+
+def _push_result_file_to_it(f: dict, keys: set, by: str = "") -> None:
+    """Best-effort: send the uploaded result file's own original spreadsheet to IT's genetics file
+    store, the first time any of its embryos is approved (not at upload - nothing reaches IT before
+    a team lead has reviewed and approved it). Never raises; sets f["fileSentToIt"] on success so a
+    later approval of another row in the same file doesn't send it again."""
+    if f.get("fileSentToIt") or not f.get("filePath") or not integration_client.configured():
+        return
+    it_id = None
+    rows = _it_pgs_cached()
+    for key in keys:
+        row = _it_row_for_key(rows, key)
+        if row and row.get("_it_id"):
+            it_id = row["_it_id"]
+            break
+    if not it_id:
+        logging.getLogger(__name__).warning(
+            "IT file upload skipped for result file=%s: none of its newly-approved keys (%s) "
+            "resolved to exactly one IT PGS row", f.get("id"), sorted(keys))
+        return
+    try:
+        data = storage.read_decompressed(UPLOADS / f["filePath"])
+        name = f.get("fileName") or f["filePath"]
+        ctype = {
+            ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".xls": "application/vnd.ms-excel",
+            ".csv": "text/csv",
+        }.get(Path(name).suffix.lower(), "application/octet-stream")
+        resp = integration_client.upload_genetics_result_file(data, name, it_id, ctype)
+        if isinstance(resp, dict) and resp.get("success") is False:
+            logging.getLogger(__name__).warning(
+                "IT result-file upload REJECTED for result file=%s response=%s", f.get("id"), json.dumps(resp))
+            return
+        f["fileSentToIt"] = True
+        enc = _encrypted_path_from_upload_response(resp)
+        if enc:
+            try:
+                userstore.log_result_file(f.get("month") or "", f["filePath"], enc, by)
+                # Intentionally NOT deleting the local temp copy here. The real flow (per user,
+                # 2026-12-08) is: upload to S3 -> IT reads the excel, matches it to PGS rows, and
+                # fills in the result columns -> only THEN is the local copy safe to delete. That
+                # matching/fill-in step doesn't exist in IT's API yet, so for now the local file is
+                # kept. Once IT ships that endpoint, call it here and delete on its success - see
+                # _delete_result_file_once_pgs_updated below for where that belongs.
+            except Exception:
+                logging.getLogger(__name__).exception("Could not log result_excel_files row for result file=%s", f.get("id"))
+    except Exception:
+        logging.getLogger(__name__).exception("IT file upload failed for result file=%s", f.get("id"))
+
+def _delete_result_file_once_pgs_updated(f: dict) -> None:
+    """Placeholder for when IT ships the endpoint that reads an uploaded result excel from S3,
+    matches its rows to PGS/embryo records, and fills in the result columns. Once that exists:
+    call it here with f's logged encrypted_file_path, and only on a confirmed-success response
+    delete the local temp copy (UPLOADS / f["filePath"]) - mirroring how _push_result_file_to_it
+    already keeps the file until this point. Not yet wired in; IT hasn't provided that endpoint."""
+    raise NotImplementedError("IT has not yet provided the PGS-results-matching endpoint")
+
 def _apply_approvals(db: Session, request: Request, user: dict, want: dict, approve: bool):
     row, files = _result_files(db)
     months = Placement(db).rf_months
@@ -994,12 +1230,16 @@ def _apply_approvals(db: Session, request: Request, user: dict, want: dict, appr
             continue
         appr = dict(f.get("approvals") or {})
         n0 = changed
+        newly = set()
         for k in keys & set(f.get("samples") or []):
             if approve and k not in appr:
-                appr[k] = stamp; changed += 1
+                appr[k] = stamp; changed += 1; newly.add(k)
             elif not approve and k in appr:
                 del appr[k]; changed += 1
         f["approvals"] = appr
+        if newly:
+            _sync_result_to_it(f, newly, user.get("username") or "")
+            _push_result_file_to_it(f, newly, user.get("username") or "")
         if changed > n0:
             names.append(f.get("fileName") or f["id"])
     if changed:
@@ -1008,14 +1248,90 @@ def _apply_approvals(db: Session, request: Request, user: dict, want: dict, appr
                      f"{changed} embryo result(s) {'approved' if approve else 'approval withdrawn'} · {', '.join(names)}", request=request)
     return {"changed": changed}
 
+# Header text (as uploaded, any case/spacing) -> our normalised result-field name (a RESULT_FIELD_TO_IT
+# key), so correcting a displayed cell before approval also corrects what gets pushed to IT. Best-effort:
+# a column we can't recognise still gets corrected on screen, it just isn't pushed to IT specially.
+_HEADER_TO_RESULT_FIELD = {
+    "qc": "qc", "conclusion": "conclusion", "result": "conclusion", "pgtresult": "conclusion",
+    "gender": "gender", "sex": "sex", "sexchromosome": "sex",
+    "karyotype": "karyotype mwf", "karyotypemwf": "karyotype mwf", "karyotypenormalwf": "karyotype normal wf",
+    "mtcopy": "mtcopy", "uniquereads": "uniquereads", "mapd": "mapd", "bincv": "bincv",
+    "cnvmergecv": "cnvmergecv", "cnvpq": "cnvpq", "autosomes": "autosomes", "embryograde": "embryo grade",
+}
+
+def _header_to_result_field(header: str):
+    return _HEADER_TO_RESULT_FIELD.get(re.sub(r"[^a-z0-9]", "", str(header or "").lower()))
+
+@app.patch("/api/result-files/{file_id}/cell")
+def edit_result_cell(file_id: str, payload: KVValue, request: Request, db: Session = Depends(get_db)):
+    """Let an approver fix a wrong value in an uploaded result before approving it: {key, column, value}.
+    Only allowed while that embryo's result is still pending - an already-approved value must be
+    un-approved first, so a client never sees a value silently change after they've seen it."""
+    user = request.state.user or {}
+    if settings.builtin_login and user.get("role") not in RESULT_APPROVE_ROLES:
+        raise HTTPException(403, "Only an admin or senior executive can edit a pending result")
+    data = payload.value if isinstance(payload.value, dict) else {}
+    key, col, value = str(data.get("key") or ""), data.get("column"), str(data.get("value") or "").strip()
+    if not key or not isinstance(col, int) or isinstance(col, bool):
+        raise HTTPException(422, "key and column are required")
+    with _rf_lock:
+        db.expire_all()
+        row, files = _result_files(db)
+        files = [dict(f) for f in files]
+        f = next((x for x in files if x.get("id") == file_id), None)
+        if not f or key not in (f.get("samples") or []):
+            raise HTTPException(404, "Not found")
+        if (f.get("approvals") or {}).get(key):
+            raise HTTPException(409, "Already approved - withdraw approval first to edit it")
+        cols = f.get("columns") or []
+        if not (0 <= col < len(cols)):
+            raise HTTPException(422, "column out of range")
+        rows = dict(f.get("rows") or {})
+        vals = list(rows.get(key) or [])
+        while len(vals) <= col:
+            vals.append("")
+        old = vals[col]
+        vals[col] = value[:500]
+        rows[key] = vals
+        f["rows"] = rows
+        field_name = _header_to_result_field(cols[col])
+        if field_name:
+            fields_map = dict(f.get("fields") or {})
+            patch = dict(fields_map.get(key) or {})
+            patch[field_name] = value[:300]
+            fields_map[key] = patch
+            f["fields"] = fields_map
+        _save_result_files(db, row, files)
+        log_activity(db, "result_edit", f"{f.get('fileName')} · {cols[col]}: '{old}' → '{value}'", request=request)
+        return {"ok": True}
+
 # Result-file entries live in one JSON value; every read-modify-write of it from these endpoints takes this lock,
 # so an approval click and the column filler can't overwrite each other.
 _rf_lock = threading.Lock()
 
+def _fetch_result_file_bytes_from_it(file_path: str) -> bytes | None:
+    """Fall back to IT's genetics file store for a result file whose local compressed copy is
+    missing, using the encrypted path logged in result_excel_files at upload time (see
+    _push_result_file_to_it). Returns None if it was never logged, or on any fetch error."""
+    enc = userstore.get_encrypted_file_path(file_path)
+    if not enc or not integration_client.configured():
+        return None
+    try:
+        data, _ctype = integration_client.get_genetics_file_viewer(enc)
+        return data
+    except Exception:
+        logging.getLogger(__name__).exception("Could not fetch result file from IT (encrypted path=%s)", enc)
+        return None
+
 def _read_file_columns(f: dict) -> dict:
     """Columns, values and red cells of a stored result file, as fields to merge into its entry ("styled" = colours read)."""
     try:
-        data = storage.read_decompressed(UPLOADS / f["filePath"])
+        try:
+            data = storage.read_decompressed(UPLOADS / f["filePath"])
+        except FileNotFoundError:
+            data = _fetch_result_file_bytes_from_it(f["filePath"])
+            if data is None:
+                raise
         cols, rows, red = result_columns.read_columns(data, f.get("fileName") or f["filePath"], f.get("sampleNames") or [], f.get("samples") or [])
         return {"columns": cols, "rows": rows, "red": red, "styled": True}
     except FileNotFoundError:
@@ -1078,16 +1394,19 @@ def log_legacy_result_delete(payload: KVValue, request: Request, db: Session = D
 # and kept in their own .xlsx as the local copy (cell_edits.py), not the database ---
 
 def _embryo_edits(sample_id: str, embryo: str) -> dict:
-    """Every saved edit of one embryo {column: value}: the Edits sheet's and this server's."""
+    """Every saved edit of one embryo {column: value}, from this server's own local record. The
+    Edited samples Google Sheet is write-only now (a human-reviewable audit trail): edits also push
+    straight to IT's DB, which is the only place a displayed value is read back from, so the sheet
+    is never read here to decide what to show."""
     k = edits_sheet.record_key(sample_id, embryo)
-    return {e["column"]: e["value"] for e in edits_sheet.merged_edits(cell_edits.list_edits())
+    return {e["column"]: e["value"] for e in cell_edits.list_edits()
             if edits_sheet.record_key(e.get("sampleId"), e.get("embryo")) == k}
 
 @app.get("/api/cell-edits")
 def get_cell_edits(db: Session = Depends(get_db)):
     local = cell_edits.list_edits()
-    merged = edits_sheet.merged_edits(local)
-    # Edits saved here that never reached the sheet (old deployment, offline) are sent again.
+    # Edits saved here that never reached the sheet (old deployment, offline) are sent again -
+    # write-only retry; the sheet itself is not read back to decide what to show (see _embryo_edits).
     missing = edits_sheet.missing_from_sheet(local)
     if missing:
         kv = db.get(KVStore, "embryomatrix-imported-cases")
@@ -1096,34 +1415,339 @@ def get_cell_edits(db: Session = Depends(get_db)):
             row = edits_sheet.full_row(rows, e["sampleId"], e["embryo"], _embryo_edits(e["sampleId"], e["embryo"]))
             if row:
                 edits_sheet.push_edit(e, row)
-    return merged
+    return local
 
 @app.get("/api/edits-sheet")
 def get_edits_sheet():
     edits_sheet.fetch_edits()  # kicks off a background retry / re-read when stale
     return edits_sheet.status()
 
+# Add Sample form field -> IT's raw PGS table column. Mandatory fields (validated non-empty below)
+# always carry a real value; the rest are sent as null when the user left them blank, never "".
+NEW_SAMPLE_TO_IT = {
+    "sampleId": "sample_id", "patient": "patient_name", "test": "test_name",
+    "receivedDate": "received_date", "receivedBy": "received_by", "biopsyDate": "date_of_biopsy",
+    "center": "center_name", "embryologist": "embryologist_name",
+    "controlTag": "control_tag", "emptyTubes": "empty_tubes",
+    "remarks": "remarks",
+}
+NEW_SAMPLE_OPTIONAL = {"center", "embryologist", "controlTag", "emptyTubes", "remarks"}
+
+def _new_sample_it_rows(values: dict, names: list, by: str = "Unknown") -> list:
+    """One IT PGS-table row per embryo tag, in the shape insert_pgs_nipgs_sample_data_single /
+    insert_bulk_pgs_nipgs_sample_data expect - this is the patient -> per-embryo-row expansion
+    that both the single and bulk Add Sample endpoints share. created_by/created_at/last_updated_by/
+    last_updated_at are sent to IT but never shown in the Add Sample form - by is whoever submitted it."""
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    rows = []
+    for tag in names:
+        sample_data = {}
+        for key, it_field in NEW_SAMPLE_TO_IT.items():
+            v = values.get(key, "")
+            sample_data[it_field] = (v or None) if key in NEW_SAMPLE_OPTIONAL else v
+        sample_data["embryo_name"] = tag
+        sample_data["number_of_embryos"] = "1"
+        # IT's insert endpoint wants is_trfattached, not a trf_received date field - "Yes" in the form
+        # means a date was filled in; "No" leaves trfReceived blank.
+        sample_data["is_trfattached"] = "true" if values.get("trfReceived") else "false"
+        sample_data["created_by"] = by
+        sample_data["created_at"] = now
+        sample_data["last_updated_by"] = by
+        sample_data["last_updated_at"] = now
+        rows.append(sample_data)
+    return rows
+
+def _push_new_sample_to_it(values: dict, names: list, by: str = "Unknown") -> list:
+    """Best-effort: create the new sample's rows in IT's PGS table too, one per embryo tag - the
+    same shape as the New Samples sheet row. Never raises; the sheet write already succeeded.
+    Returns one {"embryo","ok","error"} result per embryo tag, for a caller (e.g. a manual retry)
+    that wants to surface IT's real error instead of only logging it."""
+    results = []
+    if not integration_client.configured():
+        return results
+    for sample_data in _new_sample_it_rows(values, names, by):
+        tag = sample_data.get("embryo_name")
+        # Logged before the call (not just on failure) so the exact outgoing payload is always on
+        # record in backend/logs/app.log - the UI's success/failure toast disappears too fast to read.
+        logging.getLogger(__name__).info("IT insert payload for new sample=%s embryo=%s: %s",
+                                         values.get("sampleId"), tag, json.dumps(sample_data))
+        try:
+            resp = integration_client.insert_pgs_nipgs_sample_data_single(sample_data)
+            logging.getLogger(__name__).info("IT insert response for new sample=%s embryo=%s: %s",
+                                             values.get("sampleId"), tag, json.dumps(resp))
+            results.append({"embryo": tag, "ok": True, "error": ""})
+        except Exception as exc:
+            logging.getLogger(__name__).exception("IT insert failed for new sample=%s embryo=%s", values.get("sampleId"), tag)
+            results.append({"embryo": tag, "ok": False, "error": str(exc)[:300]})
+    return results
+
+def _it_bulk_insert_chunk(rows: list, log) -> tuple[int, int]:
+    """Insert `rows` via one insert_bulk_pgs_nipgs_sample_data call. IT's bulk endpoint gives no
+    per-row detail on failure (seen live: HTTP 500 "Failed to insert data" for an entire 255-row
+    batch) - one bad row can sink the whole transaction. So on failure, bisect the chunk and retry
+    each half as its own bulk call, recursing until it succeeds or is down to one row. This keeps a
+    healthy batch to a single efficient call and only pays for extra calls (O(log n) of them) when
+    something in the batch is actually rejected - no row's fields (remarks included) are ever
+    altered. A single row that still fails bulk is tried once more via the per-row
+    insert_pgs_nipgs_sample_data_single endpoint (the one regular one-sample-at-a-time Add Sample
+    already uses successfully) as a last resort, since a handful of irreducible rows costs nothing
+    extra. Returns (ok_count, fail_count)."""
+    if not rows:
+        return 0, 0
+    try:
+        resp = integration_client.insert_bulk_pgs_nipgs_sample_data(rows)
+        if isinstance(resp, dict) and resp.get("success") is False:
+            raise integration_client.IntegrationError(json.dumps(resp))
+        log.info("IT bulk insert OK for %d row(s)", len(rows))
+        return len(rows), 0
+    except Exception as exc:
+        if len(rows) == 1:
+            row = rows[0]
+            try:
+                resp = integration_client.insert_pgs_nipgs_sample_data_single(row)
+                log.info("IT per-row fallback insert OK for sample=%s embryo=%s: %s",
+                         row.get("sample_id"), row.get("embryo_name"), json.dumps(resp))
+                return 1, 0
+            except Exception:
+                log.exception("IT insert FAILED (bulk and per-row) for sample=%s embryo=%s",
+                              row.get("sample_id"), row.get("embryo_name"))
+                return 0, 1
+        log.warning("IT bulk insert failed for %d row(s): %s - bisecting", len(rows), str(exc)[:300])
+        mid = len(rows) // 2
+        ok1, fail1 = _it_bulk_insert_chunk(rows[:mid], log)
+        ok2, fail2 = _it_bulk_insert_chunk(rows[mid:], log)
+        return ok1 + ok2, fail1 + fail2
+
+def _push_new_samples_bulk_to_it(entries: list, by: str = "Unknown") -> None:
+    """Best-effort: push every embryo row across every sample in the batch to IT via
+    _it_bulk_insert_chunk (one call when the batch is healthy, auto-bisecting only around whatever
+    actually fails). entries is a list of (values, names) pairs, one per sample added. Never raises;
+    the local saves already succeeded."""
+    if not integration_client.configured():
+        return
+    rows = [row for values, names in entries for row in _new_sample_it_rows(values, names, by)]
+    if not rows:
+        return
+    log = logging.getLogger(__name__)
+    ok_count, fail_count = _it_bulk_insert_chunk(rows, log)
+    log.info("IT bulk push finished: %d ok, %d failed (of %d total)", ok_count, fail_count, len(rows))
+
+def _validate_new_sample(values: dict, names: list) -> str:
+    """Returns an error message, or '' when the fields for one Add Sample entry are all valid."""
+    if not values.get("sampleId") or not values.get("patient") or not values.get("test"):
+        return "Anderson ID, patient name and test name are required"
+    if not values.get("embryos"):
+        return "Number of embryos is required"
+    if not values.get("receivedDate"):
+        return "Date sample received is required"
+    if not values.get("receivedBy"):
+        return "Received by is required"
+    if not values.get("biopsyDate"):
+        return "Date of biopsy is required"
+    if not names or any(not n for n in names):
+        return "All embryo tags must be filled in"
+    return ""
+
 @app.post("/api/new-samples")
 def post_new_sample(payload: NewSampleIn, request: Request, db: Session = Depends(get_db)):
     user = _require_lab_user(request)
     names = [str(n or "").strip()[:200] for n in payload.embryoNames][:50]
     values = {k: str(v or "").strip()[:500] for k, v in payload.model_dump(exclude={"embryoNames", "embryo"}).items()}
-    if not values["sampleId"] or not values["patient"] or not values["test"]:
-        raise HTTPException(400, "Anderson ID, patient name and test name are required")
-    if not values.get("embryos"):
-        raise HTTPException(400, "Number of embryos is required")
-    if not values.get("receivedDate"):
-        raise HTTPException(400, "Date sample received is required")
-    if not values.get("biopsyDate"):
-        raise HTTPException(400, "Date of biopsy is required")
-    if not names or any(not n for n in names):
-        raise HTTPException(400, "All embryo tags must be filled in")
+    err = _validate_new_sample(values, names)
+    if err:
+        raise HTTPException(400, err)
     out = new_samples.add(values, names, user.get("username") or "Unknown")
     if not out["ok"]:
         d = out["duplicates"]
         raise HTTPException(409, f"{', '.join(d)} of {values['sampleId']} {'was' if len(d) == 1 else 'were'} already added")
     log_activity(db, "new_sample", f"{values['sampleId']} · {values['patient']} · {values['test']}", request=request)
+    threading.Thread(target=_push_new_sample_to_it, args=(values, names, user.get("username") or "Unknown"), daemon=True).start()
     return out
+
+def _bulk_add_samples(groups: list, username: str, db: Session, request: Request) -> dict:
+    """Shared by the JSON bulk endpoint and the xlsx upload: groups is a list of (values, names)
+    pairs, one per sample (patient) - same shape _push_new_sample_to_it already works with. Every
+    sample is validated and saved locally first; the IT PGS rows for the whole batch then go out in
+    one insert_bulk_pgs_nipgs_sample_data call instead of one per sample. A row that fails (bad
+    fields, or a duplicate) does not block the others."""
+    results, pushed = [], []
+    for raw_values, raw_names in groups:
+        values = {k: str(v or "").strip()[:500] for k, v in raw_values.items()}
+        names = [str(n or "").strip()[:200] for n in raw_names][:50]
+        label = values.get("sampleId") or "(no Anderson ID)"
+        err = _validate_new_sample(values, names)
+        if err:
+            results.append({"ok": False, "sampleId": label, "error": err})
+            continue
+        out = new_samples.add(values, names, username)
+        if not out["ok"]:
+            d = out["duplicates"]
+            results.append({"ok": False, "sampleId": label, "error": f"{', '.join(d)} already added"})
+            continue
+        log_activity(db, "new_sample", f"{values['sampleId']} · {values['patient']} · {values['test']}", request=request)
+        pushed.append((values, names))
+        results.append({"ok": True, "sampleId": label, "added": out["added"]})
+    if pushed:
+        threading.Thread(target=_push_new_samples_bulk_to_it, args=(pushed, username), daemon=True).start()
+    return {"results": results, "added": sum(1 for r in results if r["ok"]), "failed": sum(1 for r in results if not r["ok"])}
+
+@app.post("/api/new-samples/{sample_id}/retry-it")
+def retry_new_sample_it_push(sample_id: str, request: Request):
+    """Manually retry pushing an already-saved-locally sample's rows to IT's PGS table - for when
+    the automatic push (fired in the background right after Add Sample) failed. Surfaces IT's real
+    error per embryo tag in the response instead of only logging it."""
+    _require_lab_user(request)
+    sid = sample_id.strip()[:200]
+    entries = [e for e in new_samples._load() if e.get("values", {}).get("sampleId") == sid]
+    if not entries:
+        raise HTTPException(404, "No locally-saved sample with that Anderson ID")
+    if not integration_client.configured():
+        raise HTTPException(502, "IT integration is not configured")
+    values = {k: v for k, v in entries[0]["values"].items() if k != "embryo"}
+    names = [e["values"].get("embryo", "").strip() for e in entries if e["values"].get("embryo", "").strip()]
+    by = entries[0].get("addedBy") or "Unknown"
+    return {"results": _push_new_sample_to_it(values, names, by)}
+
+
+@app.post("/api/new-samples/bulk")
+def post_new_samples_bulk(payload: list[NewSampleIn], request: Request, db: Session = Depends(get_db)):
+    """Add several samples (patients) at once - same rules as /api/new-samples, one entry per sample,
+    one row per embryo tag within it."""
+    user = _require_lab_user(request)
+    if not payload:
+        raise HTTPException(400, "No samples to add")
+    if len(payload) > 200:
+        raise HTTPException(400, "Too many samples in one batch (max 200)")
+    groups = [(item.model_dump(exclude={"embryoNames", "embryo"}), item.embryoNames) for item in payload]
+    return _bulk_add_samples(groups, user.get("username") or "Unknown", db, request)
+
+# Add-sample bulk-upload sheet: one row per PATIENT (sample), same as Add Sample's own form - every
+# embryo tag for that patient listed together in one cell, comma-separated. The backend is what
+# expands each row into one PGS row per embryo tag (see _new_sample_it_rows), not the sheet itself.
+# Header matched by name, case/spacing-insensitive.
+BULK_XLSX_COLUMNS = [
+    ("sampleId", "Anderson ID", {"andersonid", "sampleid"}),
+    ("patient", "Patient Name", {"patientname", "patient"}),
+    ("test", "Test Name", {"testname", "test"}),
+    ("embryos", "Number Of Embryos", {"numberofembryos", "noofembryos", "embryos"}),
+    ("embryoTags", "Embryo Tags", {"embryotags", "embryotag", "embryoname", "embryo"}),
+    ("receivedDate", "Date Sample Received", {"datesamplereceived", "receiveddate", "datereceived"}),
+    ("receivedBy", "Received By", {"receivedby"}),
+    ("biopsyDate", "Date Of Biopsy", {"dateofbiopsy", "biopsydate"}),
+    ("center", "Center Name", {"centername", "client", "center"}),
+    ("embryologist", "Embryologist Name", {"embryologistname", "embryologist"}),
+    ("controlTag", "Control Tag", {"controltag", "control"}),
+    ("emptyTubes", "Empty Tubes", {"emptytubes"}),
+    ("trfReceived", "Date TRF Received", {"datetrfreceived", "trfreceiveddate", "trfreceived"}),
+    ("remarks", "Remarks", {"remarks"}),
+]
+BULK_XLSX_REQUIRED = {"sampleId", "patient", "test", "embryoTags", "receivedDate", "receivedBy", "biopsyDate"}
+BULK_XLSX_DATE_KEYS = {"receivedDate", "biopsyDate", "trfReceived"}
+
+def _norm_header(h) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(h or "").lower())
+
+def _xlsx_date(v) -> str:
+    if isinstance(v, datetime):
+        return v.strftime("%Y-%m-%d")
+    s = str(v or "").strip()
+    m = re.fullmatch(r"(\d{1,2})[-/](\d{1,2})[-/](\d{4})", s)
+    if m:
+        d, mo, y = m.groups()
+        return f"{y}-{int(mo):02d}-{int(d):02d}"
+    return s
+
+def _new_samples_bulk_template_xlsx() -> tuple[bytes, str]:
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    example = {"sampleId": "HYP0000012345", "patient": "Example Patient", "test": "PGT-A",
+               "embryos": "3", "embryoTags": "E1, E2, E3", "receivedDate": "2026-12-05",
+               "receivedBy": "Jane Doe", "biopsyDate": "2026-12-01", "center": "Example Clinic",
+               "embryologist": "Jane Doe"}
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "New samples"
+    for c, (key, label, _) in enumerate(BULK_XLSX_COLUMNS, 1):
+        cell = ws.cell(1, c, label)
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="0A7180")
+        ws.column_dimensions[chr(ord("A") + c - 1)].width = max(16, len(label) + 4)
+        ws.cell(2, c, example.get(key, ""))
+    # Written past the last data column (so a parse never mistakes it for a stray sample row).
+    note_col = len(BULK_XLSX_COLUMNS) + 2
+    ws.cell(4, note_col, "One row per patient. List every embryo tag for that patient in the Embryo "
+                         "Tags column, separated by commas (e.g. E1, E2, E3). Leave Date TRF Received "
+                         "blank if the TRF hasn't come in yet.").font = Font(italic=True, size=10, color="666666")
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue(), "Add_Samples_Bulk_Template.xlsx"
+
+def _parse_bulk_xlsx(data: bytes) -> list:
+    """The uploaded sheet -> a list of (values, names) groups, same shape _bulk_add_samples wants -
+    one per row (patient), in sheet order. Raises ValueError on a malformed sheet."""
+    from openpyxl import load_workbook
+    try:
+        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        ws = wb.active
+        rows_iter = ws.iter_rows(values_only=True)
+        header = next(rows_iter, None)
+    except Exception as exc:
+        raise ValueError(f"Could not read the file: {exc}")
+    if not header:
+        raise ValueError("The sheet is empty")
+    col_map, found = {}, set()
+    for i, h in enumerate(header):
+        n = _norm_header(h)
+        for key, _label, synonyms in BULK_XLSX_COLUMNS:
+            if key not in found and n in synonyms:
+                col_map[i] = key
+                found.add(key)
+                break
+    missing = BULK_XLSX_REQUIRED - found
+    if missing:
+        labels = [label for key, label, _ in BULK_XLSX_COLUMNS if key in missing]
+        raise ValueError(f"The sheet is missing column(s): {', '.join(labels)}")
+    out = []
+    for row in rows_iter:
+        if not row or all(c is None or str(c).strip() == "" for c in row):
+            continue
+        vals = {}
+        for i, key in col_map.items():
+            v = row[i] if i < len(row) else None
+            vals[key] = _xlsx_date(v) if key in BULK_XLSX_DATE_KEYS else str(v or "").strip()
+        if not vals.get("sampleId"):
+            continue
+        tags = [t.strip() for t in re.split(r"[,;/]+", vals.get("embryoTags", "")) if t.strip()]
+        values = {k: vals.get(k, "") for k, _l, _s in BULK_XLSX_COLUMNS if k != "embryoTags"}
+        if not values.get("embryos"):
+            values["embryos"] = str(len(tags))
+        out.append((values, tags))
+    return out
+
+@app.get("/api/new-samples/bulk-template")
+def get_new_samples_bulk_template(request: Request):
+    _require_lab_user(request)
+    data, name = _new_samples_bulk_template_xlsx()
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+@app.post("/api/new-samples/bulk-xlsx")
+async def post_new_samples_bulk_xlsx(request: Request, file: UploadFile = File(...), db: Session = Depends(get_db)):
+    """Add several samples from a filled-in copy of the bulk template - one row per embryo, grouped
+    here by Anderson ID back into samples, same validation and IT push as /api/new-samples/bulk."""
+    user = _require_lab_user(request)
+    data = await file.read(5 * 1024 * 1024 + 1)
+    if len(data) > 5 * 1024 * 1024:
+        raise HTTPException(413, "File is too large (max 5 MB)")
+    try:
+        groups = _parse_bulk_xlsx(data)
+    except ValueError as ex:
+        raise HTTPException(400, str(ex))
+    if not groups:
+        raise HTTPException(400, "No sample rows found in the sheet")
+    if len(groups) > 200:
+        raise HTTPException(400, "Too many samples in one file (max 200)")
+    return _bulk_add_samples(groups, user.get("username") or "Unknown", db, request)
 
 @app.get("/api/batches")
 def get_batches(request: Request):
@@ -1222,11 +1846,53 @@ def add_batch_sample(batch_id: str, payload: dict, request: Request, db: Session
                  f" · added {s.get('embryo') or s.get('patient') or 'sample'}", request=request)
     return b
 
+def _trf_table_rows() -> list:
+    """Best-effort: every row in IT's dedicated TRF table (empty list if unreachable)."""
+    try:
+        resp = integration_client.get_trf_sample_data_list()
+        return resp.get("response", []) if isinstance(resp, dict) and resp.get("success") else []
+    except Exception as exc:
+        logging.warning("IT TRF-table fetch failed: %s", exc)
+        return []
+
+def _norm_test(s) -> str:
+    return re.sub(r"[^A-Z0-9+]", "", str(s or "").upper())
+
+def _find_matching_trf_row(patient: str, tags: list, center: str, test: str, embryologist: str):
+    """A TRF-table row already covering this same patient - matched on patient name, center, test
+    and embryologist name, sharing at least one embryo tag. Used so a new sample's TRF ("received:
+    Yes") doesn't create a duplicate TRF-table entry when this patient's TRF was already submitted
+    (Digital TRF) or uploaded (an earlier embryo of the same sample) - that existing file is reused
+    instead, and attached onto this sample's own PGS rows. Also used right after inserting a new TRF
+    row, to recover its id (IT's insert response never includes one) - when more than one row matches
+    (e.g. a stray duplicate from an earlier typo'd center name), the most recently created one wins,
+    since whichever call site is asking just inserted or is about to insert its own row."""
+    pn, cn, tn, en = _norm_name(patient), _norm_name(center), _norm_test(test), _norm_name(embryologist)
+    want_tags = {_clean_id(t) for t in tags if t}
+    candidates = []
+    for row in _trf_table_rows():
+        if (_norm_name(row.get("patient_name") or "") != pn or _norm_name(row.get("center_name") or "") != cn
+                or _norm_test(row.get("test_name") or "") != tn or _norm_name(row.get("embryologist_name") or "") != en):
+            continue
+        row_tags = {_clean_id(t) for t in re.split(r"[,;/]+", str(row.get("embryo_name") or "")) if t}
+        if want_tags and row_tags and not (want_tags & row_tags):
+            continue
+        candidates.append(row)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda r: str(r.get("created_at") or ""))
+
 @app.post("/api/new-samples/trf")
 async def upload_sample_trf(request: Request, sampleId: str = Form(...), patient: str = Form(""),
                             file: UploadFile = File(...), db: Session = Depends(get_db)):
-    """The paper TRF for a sample added through Add sample - a PDF, or a photo / scan of it. It is kept with
-    the other TRFs and pulled to the storage PC as TRFS/<sample id>_<patient>.<ext>."""
+    """The paper TRF for a sample added through Add sample - a PDF, or a photo / scan of it.
+    S3-only: it must upload to IT's genetics file store or the request fails - no local copy is kept.
+
+    Add Sample itself always only creates PGS rows (see _push_new_sample_to_it); this is the one
+    place "TRF received: Yes" touches IT's dedicated TRF table, and even then only when this patient
+    doesn't already have a row there (a Digital TRF submission, or an earlier embryo of this same
+    sample) - when they do, that existing TRF's file is reused instead of registering a duplicate.
+    Either way, the (new or reused) file is also attached directly onto this sample's own PGS rows."""
     user = _require_lab_user(request)
     sid, pat = sampleId.strip()[:200], patient.strip()[:255]
     if not sid:
@@ -1234,23 +1900,170 @@ async def upload_sample_trf(request: Request, sampleId: str = Form(...), patient
     data = await file.read(15 * 1024 * 1024 + 1)
     if len(data) > 15 * 1024 * 1024:
         raise HTTPException(413, "File is too large (max 15 MB)")
-    if data[:5] == b"%PDF-":
-        ext = "pdf"
-    elif data[:3] == b"\xff\xd8\xff":
-        ext = "jpg"
-    elif data[:8] == b"\x89PNG\r\n\x1a\n":
-        ext = "png"
-    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        ext = "webp"
-    else:
+    ext, ctype = {
+        b"%PDF-": ("pdf", "application/pdf"),
+    }.get(data[:5], (None, None))
+    if not ext:
+        if data[:3] == b"\xff\xd8\xff":
+            ext, ctype = "jpg", "image/jpeg"
+        elif data[:8] == b"\x89PNG\r\n\x1a\n":
+            ext, ctype = "png", "image/png"
+        elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            ext, ctype = "webp", "image/webp"
+    if not ext:
         raise HTTPException(415, "Please choose a PDF, JPG or PNG file")
-    stored = storage.write_compressed_bytes(UPLOADS, f"sampletrf-{uuid.uuid4().hex}.{ext}", data)
+    if not integration_client.configured():
+        raise HTTPException(502, "Cannot save the TRF: the S3/IT integration is not configured")
+    username = user.get("username") or ""
     n = db.query(SampleTrf).filter(SampleTrf.sample_id == sid).count()
-    row = SampleTrf(sample_id=sid, patient_name=pat, file_path=stored, uploaded_by=user.get("username") or "",
-                    filename=f"{sid}{'' if n == 0 else f'_{n + 1}'}.{ext}")
+    filename = f"{sid}{'' if n == 0 else f'_{n + 1}'}.{ext}"
+    entries = [e for e in new_samples._load() if e.get("values", {}).get("sampleId") == sid]
+    v = entries[0]["values"] if entries else {}
+    tags = [e["values"].get("embryo", "").strip() for e in entries if e["values"].get("embryo", "").strip()]
+    pat = pat or v.get("patient", "")
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        existing = _find_matching_trf_row(pat, tags, v.get("center", ""), v.get("test", ""), v.get("embryologist", ""))
+        it_trf_id = str(existing["id"]) if existing and existing.get("id") is not None else None
+        existing_path = (existing or {}).get("trf_file_path") or ""
+        if existing_path:
+            file_bytes, _vctype = integration_client.get_genetics_file_viewer(existing_path)
+        else:
+            if not it_trf_id:
+                m = re.fullmatch(r"(\d{4})-(\d{2})-\d{2}", str(v.get("receivedDate") or v.get("biopsyDate") or ""))
+                trf_insert_payload = {
+                    "date_of_biopsy": v.get("biopsyDate") or None,
+                    "no_of_embryos": len(tags) or None,
+                    "embryo_name": ", ".join(tags) or None,
+                    "patient_name": pat,
+                    "test_name": v.get("test") or None,
+                    "center_name": v.get("center") or None,
+                    "embryologist_name": v.get("embryologist") or None,
+                    "month": f"{m.group(1)}-{m.group(2)}" if m else None,
+                    "created_by": username, "created_at": now,
+                    "last_updated_by": username, "last_updated_at": now,
+                }
+                trf_insert_resp = integration_client.insert_trf_sample_data_single(trf_insert_payload)
+                logging.getLogger(__name__).info("IT TRF insert payload for sample=%s: %s", sid,
+                                                  json.dumps(trf_insert_payload))
+                logging.getLogger(__name__).info("IT TRF insert response for sample=%s: %s", sid,
+                                                  json.dumps(trf_insert_resp))
+                if not (isinstance(trf_insert_resp, dict) and trf_insert_resp.get("success")):
+                    raise RuntimeError(f"IT rejected the new TRF record: {trf_insert_resp}")
+                created = _it_resp_row(trf_insert_resp)
+                # Confirmed 2026-12-08: IT's insert response never carries the new row's id (just
+                # {"success": true, "message": "..."}). Look it back up by its identifying fields,
+                # same as the existing-row lookup just above.
+                if not created:
+                    created = _find_matching_trf_row(pat, tags, v.get("center", ""), v.get("test", ""),
+                                                     v.get("embryologist", ""))
+                it_trf_id = str(created["id"]) if created and created.get("id") is not None else None
+            if not it_trf_id:
+                raise RuntimeError("Could not resolve the new TRF record's id (not in insert response, "
+                                   "and no matching row found in IT's TRF table)")
+            integration_client.update_trf_sample_data(
+                {"id": it_trf_id, "last_updated_by": username, "last_updated_at": now},
+                file_bytes=data, filename=filename, content_type=ctype)
+            file_bytes = data
+        for it_id in _it_ids_for_sample(sid, pat, force=True):
+            integration_client.upload_genetics_file(file_bytes, filename, it_id, "TRF", ctype)
+    except Exception as exc:
+        raise HTTPException(502, f"Could not upload the TRF to S3: {exc}")
+    row = SampleTrf(sample_id=sid, patient_name=pat, file_path="", uploaded_by=username,
+                    filename=filename, it_trf_id=it_trf_id)
     db.add(row); db.commit()
     log_activity(db, "sample_trf", f"{sid} · {pat} · TRF uploaded", request=request)
     return {"ok": True, "id": row.id}
+
+# Registry column -> IT's raw PGS field name, so a manual correction lands in IT's own table,
+# not just the Edits Sheet (which stays as the human-reviewable audit trail it already was).
+CELL_EDIT_TO_IT = {
+    "dna conc unpurified": "dna_conc_unpurified",
+    "dna conc purified": "dna_conc_purified",
+    "karyotype": "karyotype",
+    "pgt result": "pgta_result",
+    "ngs report": "ngs_report",
+    # Widened 2026-12-11: IT's update_nipgs_sample_data (by row id) now accepts every one of
+    # these too, not just the original 5 - see EDITABLE_COLUMNS in cell_edits.py.
+    "embryo grade": "embryo_grade",
+    "conclusion": "pgta_result",
+    "qc": "qc",
+    "gender": "gender",
+    "sex chromosome": "sex_chromosome",
+    "autosomes": "autosomes",
+    "karyotype normal wf": "karyotype_normal_wf",
+    "mapd": "mapd",
+    "mtcopy": "mtcopy",
+    "unique reads": "unique_reads",
+    "bincv": "bincv",
+    "cnvmergecv": "cnvmergecv",
+    "cnvpq": "cnvpq",
+    "test name": "test_name",
+    "center name": "center_name",
+    "location": "location",
+    "age": "age",
+    "embryologist name": "embryologist_name",
+    "date of biopsy": "date_of_biopsy",
+    "date sample received": "received_date",
+    "received by": "received_by",
+    "box number": "box_number",
+    "remarks": "remarks",
+    "wga done on": "wga_done_on",
+    "wga done by": "wga_done_by",
+    "wga storage box": "wga_storage_box",
+    "kit detail": "kit_detail",
+    "seq platform": "sequence_platform",
+    "seq date": "sequence_date",
+    "attune upload": "attune_upload",
+    "report date": "report_date",
+    "report tentative date": "report_tentative_date",
+    "transferred on": "transferred_on",
+    "transferred by": "transferred_by",
+    "transfer details": "transferred_details",
+    # Identity/lookup columns - opened on request 2026-12-11. _it_id_for_case_embryo still
+    # finds the row using the value on screen *before* this edit, so a single rename is safe;
+    # it's only this row's OWN past edits (stored in cell_edits.xlsx keyed by sample id+embryo)
+    # that can stop matching afterward if one of these changes.
+    "sample id": "sample_id",
+    "patient name": "patient_name",
+    "embryo name": "embryo_name",
+    "embryo tag": "embryo_tag",
+    "run id": "run_id",
+    "month": "month",
+    "report status": "report_status",
+}
+# Registry columns stored dd-mm-yyyy that need converting to IT's yyyy-mm-dd before push.
+CELL_EDIT_DATE_COLUMNS = {
+    "ngs report", "date of biopsy", "date sample received", "wga done on", "seq date",
+    "attune upload", "report date", "report tentative date", "transferred on",
+}
+
+def _dmy_dash_to_iso(s: str) -> str:
+    """'20-12-2027' (the registry's date format) -> '2027-12-20' (IT's). '' if unparseable."""
+    m = re.fullmatch(r"(\d{2})-(\d{2})-(\d{4})", str(s or "").strip())
+    return f"{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else ""
+
+def _push_cell_edit_to_it(sample_id: str, embryo: str, column: str, value: str, username: str) -> None:
+    """Best-effort: push a manual registry correction to IT's PGS table too. Never raises."""
+    it_field = CELL_EDIT_TO_IT.get(column)
+    if not it_field or not integration_client.configured():
+        return
+    it_id = _it_id_for_case_embryo(sample_id, embryo)
+    if not it_id:
+        return
+    v = _dmy_dash_to_iso(value) if column in CELL_EDIT_DATE_COLUMNS else value
+    payload = {
+        "id": it_id, it_field: _it_blankable_value(it_field, v), "last_updated_by": username,
+        "last_updated_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        resp = integration_client.update_nipgs_sample_data(payload)
+        if not (isinstance(resp, dict) and resp.get("success", True)):
+            logging.getLogger(__name__).warning(
+                "IT cell-edit sync REJECTED for sample=%s embryo=%s column=%s payload=%s response=%s",
+                sample_id, embryo, column, json.dumps(payload), json.dumps(resp))
+    except Exception:
+        logging.getLogger(__name__).exception("IT cell-edit sync failed for sample=%s embryo=%s column=%s", sample_id, embryo, column)
 
 @app.post("/api/cell-edits")
 def post_cell_edit(payload: CellEditIn, request: Request, db: Session = Depends(get_db)):
@@ -1272,6 +2085,7 @@ def post_cell_edit(payload: CellEditIn, request: Request, db: Session = Depends(
                                {**_embryo_edits(entry["sampleId"], entry["embryo"]), entry["column"]: entry["value"]}, payload.row)
     edits_sheet.retry_pending()
     entry["sheet"] = edits_sheet.push_edit(entry, row)
+    _push_cell_edit_to_it(entry["sampleId"], entry["embryo"], entry["column"], entry["value"], user.get("username") or "")
     return entry
 
 @app.delete("/api/cell-edits")
@@ -1337,31 +2151,56 @@ def _prune_activity_log(db: Session) -> int:
     db.commit()
     return n
 
+def _image_url(file_path: str | None, it_file_path: str | None) -> str | None:
+    """Where the browser should fetch this file's bytes from: the local /uploads/ copy if one was
+    kept, else our own proxy to IT's genetics-file-viewer (S3-only files have no local copy at all)."""
+    if file_path:
+        return f"/uploads/{file_path}"
+    if it_file_path:
+        return f"/api/integration/file?file={urllib.parse.quote(it_file_path, safe='')}"
+    return None
+
 @app.post("/api/cases/{case_code}/images")
 def upload_case_images(
     case_code: str,
     request: Request,
     embryo_label: str = Form(""),
+    filetype: str = Form("Embryo"),
     files: list[UploadFile] = File(...),
     db: Session = Depends(get_db),
 ):
+    """S3-only: nothing is kept on this server. Every file must upload to IT's genetics file store
+    or the whole request fails - there is no local fallback copy to fall back on."""
+    filetype = filetype if filetype in ("Embryo", "CNV chart") else "Embryo"
+    if not integration_client.configured():
+        raise HTTPException(502, "Cannot save images: the S3/IT integration is not configured")
+    it_id = _it_id_for_case_embryo(case_code, embryo_label)
+    if not it_id:
+        raise HTTPException(422, "Could not match this case/embryo to a PGS sample - cannot upload to S3")
     saved = []
     for f in files:
-        ext = Path(f.filename or "").suffix
-        stored_name = f"{uuid.uuid4().hex}{ext}"
-        disk_name = storage.write_compressed(UPLOADS, stored_name, f.file)
+        file_bytes = f.file.read()
+        content_type = f.content_type or "application/octet-stream"
+        try:
+            resp = integration_client.upload_genetics_file(file_bytes, f.filename or "image", it_id, filetype, content_type)
+        except Exception as exc:
+            raise HTTPException(502, f"Could not upload {f.filename or 'file'} to S3: {exc}")
+        if isinstance(resp, dict) and resp.get("success") is False:
+            raise HTTPException(502, f"Could not upload {f.filename or 'file'} to S3: {resp.get('message') or resp}")
         img = CaseImage(
             case_code=case_code,
             embryo_label=embryo_label or None,
-            filename=f.filename or stored_name,
-            content_type=f.content_type or "application/octet-stream",
-            file_path=disk_name,
+            filename=f.filename or f"image-{uuid.uuid4().hex}",
+            content_type=content_type,
+            file_path="",
+            filetype=filetype,
+            it_file_path=(resp or {}).get("file_path") if isinstance(resp, dict) else None,
         )
         db.add(img); db.commit(); db.refresh(img)
         saved.append({
             "id": img.id, "caseId": img.case_code, "embryo": img.embryo_label,
-            "filename": img.filename, "url": f"/uploads/{img.file_path}",
-            "addedAt": img.added_at.isoformat(),
+            "filename": img.filename, "url": _image_url(img.file_path, img.it_file_path),
+            "addedAt": img.added_at.isoformat(), "filetype": img.filetype,
         })
     where = f"case {case_code}" + (f", embryo {embryo_label}" if embryo_label else "")
     log_activity(db, "image_upload", f"{len(saved)} image(s) for {where}: {', '.join(x['filename'] for x in saved)}", request=request)
@@ -1386,9 +2225,9 @@ def list_all_images(since_id: int = 0, db: Session = Depends(get_db)):
         return f"{pl.case_folder(r.case_code)}/{prefix}{r.id}_{_safe_name(r.filename, f'image{r.id}')}"
     return [{
         "id": r.id, "caseId": r.case_code, "embryo": r.embryo_label,
-        "filename": r.filename, "url": f"/uploads/{r.file_path}",
+        "filename": r.filename, "url": _image_url(r.file_path, r.it_file_path),
         "addedAt": r.added_at.isoformat(), "runId": run_by_case.get(r.case_code),
-        "relPath": image_path(r),
+        "relPath": image_path(r), "filetype": r.filetype, "s3Only": not r.file_path,
     } for r in rows]
 
 @app.get("/api/cases/{case_code}/images")
@@ -1396,40 +2235,55 @@ def list_case_images(case_code: str, db: Session = Depends(get_db)):
     rows = db.query(CaseImage).filter(CaseImage.case_code == case_code).order_by(CaseImage.added_at.desc()).all()
     return [{
         "id": r.id, "caseId": r.case_code, "embryo": r.embryo_label,
-        "filename": r.filename, "url": f"/uploads/{r.file_path}",
-        "addedAt": r.added_at.isoformat(),
+        "filename": r.filename, "url": _image_url(r.file_path, r.it_file_path),
+        "addedAt": r.added_at.isoformat(), "filetype": r.filetype, "s3Only": not r.file_path,
     } for r in rows]
 
 @app.post("/api/images/{image_id}/replace")
 def replace_image(image_id: int, request: Request, file: UploadFile = File(...), db: Session = Depends(get_db)):
-    """Swap an image for a new file. Kept on the same case + embryo; stored as a NEW row so the lab-PC sync downloads
-    the new picture (it never deletes local copies, so the old file stays on that PC)."""
+    """Swap an image for a new file, on the same case + embryo + filetype (Embryo photo vs CNV chart).
+    S3-only: the new file must upload to IT's genetics file store or the request fails - no local copy
+    is kept either for the old or the new file."""
     old = db.get(CaseImage, image_id)
     if not old:
         raise HTTPException(404, "Not found")
     if not (file.content_type or "").startswith("image/"):
         raise HTTPException(422, "Please choose an image file")
-    ext = Path(file.filename or "").suffix
-    disk_name = storage.write_compressed(UPLOADS, f"{uuid.uuid4().hex}{ext}", file.file)
-    new = CaseImage(case_code=old.case_code, embryo_label=old.embryo_label, filename=file.filename or disk_name,
-                    content_type=file.content_type or "application/octet-stream", file_path=disk_name)
-    old_path = UPLOADS / old.file_path
+    if not integration_client.configured():
+        raise HTTPException(502, "Cannot save images: the S3/IT integration is not configured")
+    it_id = _it_id_for_case_embryo(old.case_code, old.embryo_label or "")
+    if not it_id:
+        raise HTTPException(422, "Could not match this case/embryo to a PGS sample - cannot upload to S3")
+    file_bytes = file.file.read()
+    content_type = file.content_type or "application/octet-stream"
+    try:
+        resp = integration_client.upload_genetics_file(file_bytes, file.filename or "image", it_id, old.filetype or "Embryo", content_type)
+    except Exception as exc:
+        raise HTTPException(502, f"Could not upload the replacement to S3: {exc}")
+    if isinstance(resp, dict) and resp.get("success") is False:
+        raise HTTPException(502, f"Could not upload the replacement to S3: {resp.get('message') or resp}")
+    new = CaseImage(case_code=old.case_code, embryo_label=old.embryo_label,
+                    filename=file.filename or f"image-{uuid.uuid4().hex}",
+                    content_type=content_type, file_path="", filetype=old.filetype or "Embryo",
+                    it_file_path=(resp or {}).get("file_path") if isinstance(resp, dict) else None)
+    old_path = UPLOADS / old.file_path if old.file_path else None
     old_name = old.filename
     db.add(new); db.delete(old); db.commit(); db.refresh(new)
-    if old_path.exists():
+    if old_path and old_path.exists():
         old_path.unlink()
     log_activity(db, "image_replace", f"{old_name} → {new.filename} on case {new.case_code}" + (f", embryo {new.embryo_label}" if new.embryo_label else ""), request=request)
     return {"id": new.id, "caseId": new.case_code, "embryo": new.embryo_label, "filename": new.filename,
-            "url": f"/uploads/{new.file_path}", "addedAt": new.added_at.isoformat()}
+            "url": _image_url(new.file_path, new.it_file_path), "addedAt": new.added_at.isoformat(), "filetype": new.filetype}
 
 @app.delete("/api/images/{image_id}")
 def delete_image(image_id: int, request: Request, db: Session = Depends(get_db)):
     img = db.get(CaseImage, image_id)
     if not img:
         raise HTTPException(404, "Not found")
-    path = UPLOADS / img.file_path
-    if path.exists():
-        path.unlink()
+    if img.file_path:
+        path = UPLOADS / img.file_path
+        if path.exists():
+            path.unlink()
     detail = f"{img.filename} from case {img.case_code}" + (f", embryo {img.embryo_label}" if img.embryo_label else "")
     db.delete(img); db.commit()
     log_activity(db, "image_delete", detail, request=request)
@@ -1632,6 +2486,109 @@ def _generate_trf_pdf(db: Session, t: TrfSubmission):
     except Exception as exc:
         print(f"TRF PDF render failed for {t.ref}: {exc}")
 
+def _it_resp_row(resp) -> dict | None:
+    """The created/updated row inside an IT insert/update response - tolerant of the "response"
+    key convention IT's other endpoints use. None if the call failed or the shape is unrecognised."""
+    if not isinstance(resp, dict) or not resp.get("success"):
+        return None
+    row = resp.get("response", resp.get("dataresponse"))
+    if isinstance(row, list):
+        row = row[0] if row else None
+    return row if isinstance(row, dict) else None
+
+def _trf_it_embryo_fields(data: dict) -> tuple[str, str]:
+    """(embryo_name, embryo_grade) - comma-joined labels/grades, matching IT's "GS-1,2" style."""
+    labels = [str(e.get("label") or "").strip() for e in (data.get("embryos") or [])]
+    grades = [str(e.get("grade") or "").strip() for e in (data.get("embryos") or [])]
+    return ", ".join(l for l in labels if l), ", ".join(g for g in grades if g)
+
+def _push_trf_submit_to_it(db: Session, t: TrfSubmission) -> None:
+    """Best-effort: create this Digital TRF submission as a row in IT's dedicated TRF table too
+    (separate from the PGS/NIPGS table - a TRF exists, and can be approved, before any PGS row does).
+    Never raises; records IT's row id on the submission so a later approval updates it in place
+    instead of creating a duplicate row."""
+    if not integration_client.configured():
+        return
+    d = t.data or {}
+    embryo_name, embryo_grade = _trf_it_embryo_fields(d)
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    by = t.submitted_by or "clinic"
+    payload = {
+        "date_of_biopsy": d.get("biopsyDate") or None,
+        "no_of_embryos": len(d.get("embryos") or []),
+        "embryo_name": embryo_name or None,
+        "patient_name": t.patient_name,
+        "test_name": "+".join(x for x in (d.get("tests") or []) if x) or None,
+        "center_name": t.clinic,
+        "embryologist_name": d.get("embryologistName") or None,
+        "month": f"{t.submitted_at:%Y-%m}",
+        "embryo_grade": embryo_grade or None,
+        "is_approved": None,
+        "approved_time": None,
+        "created_by": by,
+        "created_at": now,
+        "last_updated_by": by,
+        "last_updated_at": now,
+    }
+    try:
+        resp = integration_client.insert_trf_sample_data_single(payload)
+        logging.getLogger(__name__).info("IT TRF insert payload for %s: %s", t.ref, json.dumps(payload))
+        logging.getLogger(__name__).info("IT TRF insert response for %s: %s", t.ref, json.dumps(resp))
+        if not (isinstance(resp, dict) and resp.get("success")):
+            logging.getLogger(__name__).warning("IT TRF insert REJECTED for %s: %s", t.ref, json.dumps(resp))
+            return
+        row = _it_resp_row(resp)
+        # Confirmed 2026-12-08: IT's insert response never carries the new row's id (just
+        # {"success": true, "message": "..."}), same as the sibling PGS-insert endpoint. So look the
+        # row back up the same way _find_matching_trf_row already does for the physical-TRF path.
+        if not row:
+            tags = [str(e.get("label") or "").strip() for e in (d.get("embryos") or [])]
+            row = _find_matching_trf_row(t.patient_name, tags, t.clinic, payload["test_name"] or "",
+                                         d.get("embryologistName") or "")
+        if row and row.get("id") is not None:
+            t.it_trf_id = str(row["id"])
+            db.commit()
+        else:
+            logging.getLogger(__name__).warning(
+                "IT TRF insert for %s: could not resolve the new row's id (not in insert response, "
+                "and no matching row found in IT's TRF table) - approval/status sync will be skipped", t.ref)
+    except Exception:
+        logging.getLogger(__name__).exception("IT TRF insert failed for %s", t.ref)
+
+def _push_trf_status_to_it(t: TrfSubmission, status: str, username: str) -> None:
+    """Best-effort: mirror a Digital TRF's Approved/Rejected decision onto IT's TRF table row,
+    attaching the generated PDF to it (as the TRF's file) if one was rendered. Never raises."""
+    if not integration_client.configured():
+        return
+    if not t.it_trf_id:
+        logging.getLogger(__name__).warning(
+            "Skipping IT TRF status sync for %s: no it_trf_id (insert never returned a row id)", t.ref)
+        return
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    payload = {
+        "id": t.it_trf_id,
+        "is_approved": status == "Approved",
+        "approved_time": now,
+        "last_updated_by": username,
+        "last_updated_at": now,
+    }
+    pdf_bytes = None
+    if t.pdf_file_path:
+        try:
+            pdf_bytes = storage.read_decompressed(UPLOADS / t.pdf_file_path)
+        except Exception:
+            pdf_bytes = None
+    try:
+        resp = integration_client.update_trf_sample_data(
+            payload, file_bytes=pdf_bytes, filename=(t.pdf_filename or f"{t.ref}.pdf"),
+            content_type="application/pdf")
+        logging.getLogger(__name__).info("IT TRF status sync response for %s: %s", t.ref, json.dumps(resp))
+        if not (isinstance(resp, dict) and resp.get("success", True)):
+            logging.getLogger(__name__).warning(
+                "IT TRF status sync REJECTED for %s payload=%s response=%s", t.ref, json.dumps(payload), json.dumps(resp))
+    except Exception:
+        logging.getLogger(__name__).exception("IT TRF status sync failed for %s", t.ref)
+
 @app.post("/api/trf")
 async def submit_trf(request: Request, db: Session = Depends(get_db)):
     body = await request.body()
@@ -1675,6 +2632,7 @@ async def submit_trf(request: Request, db: Session = Depends(get_db)):
     db.add(t); db.commit(); db.refresh(t)
     _generate_trf_pdf(db, t)
     _create_followup_from_trf(db, t, (request.state.user or {}).get("username") or "")
+    _push_trf_submit_to_it(db, t)
     _trf_recent[ip] = recent + [now]
     log_activity(db, "trf_submit", f"{t.ref} · {t.patient_name} · {t.clinic}", request=request)
     return {"id": t.id, "ref": t.ref, "submittedAt": _iso_utc(t.submitted_at)}
@@ -1717,22 +2675,24 @@ def get_trf_image(name: str, request: Request):
 
 @app.get("/api/trf")
 def list_trfs(request: Request, db: Session = Depends(get_db)):
-    _require_lab_user(request)
+    user = _require_lab_user(request)
     rows = db.query(TrfSubmission).order_by(TrfSubmission.submitted_at.desc()).all()
-    return [_trf_summary(t) for t in rows]
+    return [_trf_summary(t) for t in rows if _trf_visible(user, t)]
 
 @app.get("/api/trf/{trf_id}")
 def get_trf(trf_id: int, request: Request, db: Session = Depends(get_db)):
-    _require_lab_user(request)
+    user = _require_lab_user(request)
     t = db.get(TrfSubmission, trf_id)
-    if not t:
+    if not t or not _trf_visible(user, t):
         raise HTTPException(404, "Not found")
     return {**_trf_summary(t), "data": t.data}
 
 @app.delete("/api/trf/{trf_id}")
 def delete_trf(trf_id: int, request: Request, db: Session = Depends(get_db)):
     """Permanently removes a submitted TRF and its stored PDF."""
-    _require_lab_user(request)
+    user = _require_lab_user(request)
+    if _is_external(user.get("role", "")):  # deleting a submitted TRF is a lab decision, never the submitter's own
+        raise HTTPException(403, "Not allowed")
     t = db.get(TrfSubmission, trf_id)
     if not t:
         raise HTTPException(404, "Not found")
@@ -1780,6 +2740,12 @@ async def preview_trf_pdf(request: Request):
         print(f"TRF preview failed: {exc}")
         raise HTTPException(500, "The TRF could not be rendered")
     return Response(content=pdf, media_type="application/pdf", headers={"Content-Disposition": 'inline; filename="TRF.pdf"'})
+
+def _trf_visible(user: dict, t: TrfSubmission) -> bool:
+    """Staff may see any TRF; an external (client/embryologist) login only the forms it submitted
+    itself - the same rule as _can_touch_signed, applied to reading the list/detail/PDF too, so a
+    direct API call can't read another clinic's patient data just because the UI never does."""
+    return not _is_external(user.get("role", "")) or (t.submitted_by or "") == (user.get("username") or "")
 
 def _can_touch_signed(user: dict, t: TrfSubmission):
     """Staff may use any TRF's signed copy; an external login only the forms they submitted themselves."""
@@ -1846,9 +2812,9 @@ def download_signed_trf(trf_id: int, request: Request, db: Session = Depends(get
 @app.get("/api/trf/{trf_id}/pdf")
 def download_trf_pdf(trf_id: int, request: Request, db: Session = Depends(get_db)):
     """The TRF's PDF as a normal .pdf download named after the TRF (the stored copy is gzip-compressed at rest)."""
-    _require_lab_user(request)
+    user = _require_lab_user(request)
     t = db.get(TrfSubmission, trf_id)
-    if not t or not t.pdf_file_path:
+    if not t or not t.pdf_file_path or not _trf_visible(user, t):
         raise HTTPException(404, "Not found")
     full = (UPLOADS / t.pdf_file_path).resolve()
     if UPLOADS.resolve() not in full.parents or not full.is_file():
@@ -1917,6 +2883,8 @@ def _notify_trf_client(t: TrfSubmission, status: str) -> str:
 @app.patch("/api/trf/{trf_id}")
 def update_trf_status(trf_id: int, payload: KVValue, request: Request, db: Session = Depends(get_db)):
     user = _require_lab_user(request)
+    if _is_external(user.get("role", "")):  # approving/rejecting a TRF is a lab decision, never the submitter's own
+        raise HTTPException(403, "Not allowed")
     t = db.get(TrfSubmission, trf_id)
     if not t:
         raise HTTPException(404, "Not found")
@@ -1932,16 +2900,102 @@ def update_trf_status(trf_id: int, payload: KVValue, request: Request, db: Sessi
     t.status, t.status_by, t.status_at, t.status_note = status, user.get("username") or "", datetime.utcnow(), note
     db.commit()
     log_activity(db, "trf_status", f"{t.ref} · {t.patient_name} → {status}" + (f" · {note}" if note else ""), request=request)
+    if changed and status in ("Approved", "Rejected"):
+        _push_trf_status_to_it(t, status, user.get("username") or "")
     out = _trf_summary(t)
     out["emailStatus"] = _notify_trf_client(t, status) if changed and status in ("Approved", "Rejected") else ""
     return out
+
+@app.get("/api/trf/patient-search")
+def trf_patient_search(q: str, request: Request):
+    """Search IT's live PGS table by patient name, for linking a submitted Digital TRF to a case -
+    one entry per sample id (a patient's embryos share one sample id, so this groups them). A lab
+    user picks one of these; its sampleId is what gets sent as the caseCode to /api/trf/{id}/case."""
+    user = _require_lab_user(request)
+    if _is_external(user.get("role", "")):
+        raise HTTPException(403, "Not allowed")
+    q = q.strip()
+    if len(q) < 2:
+        return {"patients": []}
+    nq = _norm_name(q)
+    by_sample: dict = {}
+    for r in _it_pgs_cached():
+        pname = _field(r, "patient name", "patient")
+        if not pname or nq not in _norm_name(pname):
+            continue
+        sid = _field(r, "sample id", "sample no") or _field(r, "case id")
+        if not sid:
+            continue
+        # Grouped by (sample id, patient name), not sample id alone: a sample awaiting a real
+        # Anderson ID can carry a shared placeholder id (e.g. "Reg 31-12-2025") across more than
+        # one patient - grouping by id alone would silently merge them into one mislabelled result.
+        g = by_sample.setdefault((sid, _norm_name(pname)), {
+            "sampleId": sid, "patient": pname,
+            "center": _field(r, "center name", "hospital clinic name", "client"),
+            "test": _field(r, "test name", "test"),
+            "embryologist": _field(r, "embryologist name", "embryologist"),
+            "embryos": set(),
+        })
+        tag = _field(r, "embryo name", "embryo id", "embryo")
+        if tag:
+            g["embryos"].add(tag)
+    out = []
+    for g in by_sample.values():
+        g["embryoCount"] = len(g["embryos"]) or 1
+        del g["embryos"]
+        out.append(g)
+    out.sort(key=lambda g: g["patient"])
+    return {"patients": out[:50]}
+
+def _it_ids_for_sample(sample_id: str, patient_name: str = "", force: bool = False) -> list:
+    """Every IT PGS row's _it_id sharing this sample id - a patient's embryos are separate rows
+    there, so linking a TRF to the sample must reach all of them, not just one. force=True is for
+    a sample this same request just created - the cache may still predate that write.
+
+    A sample awaiting a real Anderson ID can carry a shared placeholder id (e.g. "Reg 31-12-2025")
+    across more than one patient; when that happens here, narrow to patient_name (the TRF's own
+    patient name) so the file doesn't also land on a different patient's rows. Left alone when the
+    sample id isn't ambiguous, since clinic-typed spelling may not match the registry exactly."""
+    sid = _clean_id(sample_id)
+    if not sid:
+        return []
+    rows = [r for r in _it_pgs_cached(force=force) if _clean_id(r.get("sample id")) == sid]
+    names = {_norm_name(_field(r, "patient name", "patient")) for r in rows}
+    if patient_name and len(names) > 1:
+        pn = _norm_name(patient_name)
+        narrowed = [r for r in rows if _norm_name(_field(r, "patient name", "patient")) == pn]
+        if narrowed:
+            rows = narrowed
+    return [r["_it_id"] for r in rows if r.get("_it_id")]
+
+def _push_trf_pdf_to_pgs_rows(case_code: str, t: TrfSubmission) -> None:
+    """Best-effort: once a Digital TRF is linked to a case (a sample id), attach its generated PDF
+    to every embryo row of that sample in IT's PGS table. Never raises."""
+    if not integration_client.configured() or not t.pdf_file_path:
+        return
+    try:
+        data = storage.read_decompressed(UPLOADS / t.pdf_file_path)
+    except Exception:
+        return
+    filename = t.pdf_filename or f"{t.ref}.pdf"
+    for it_id in _it_ids_for_sample(case_code, t.patient_name):
+        try:
+            resp = integration_client.upload_genetics_file(data, filename, it_id, "TRF", "application/pdf")
+            if isinstance(resp, dict) and resp.get("success") is False:
+                logging.getLogger(__name__).warning(
+                    "IT TRF-PDF attach REJECTED for case=%s it_id=%s response=%s", case_code, it_id, json.dumps(resp))
+        except Exception:
+            logging.getLogger(__name__).exception("IT TRF-PDF attach failed for case=%s it_id=%s", case_code, it_id)
 
 @app.patch("/api/trf/{trf_id}/case")
 def link_trf_case(trf_id: int, payload: KVValue, request: Request, db: Session = Depends(get_db)):
     """Links a submitted TRF to a case, since the clinic-typed patient name has
     no reliable automatic match - a lab user confirms it. This is what lets the
-    lab-PC sync script route the TRF's PDF into that case's folder."""
-    _require_lab_user(request)
+    lab-PC sync script route the TRF's PDF into that case's folder, and pushes the
+    TRF's generated PDF to every one of that patient's embryo rows in IT's PGS table."""
+    user = _require_lab_user(request)
+    if _is_external(user.get("role", "")):
+        raise HTTPException(403, "Not allowed")
     t = db.get(TrfSubmission, trf_id)
     if not t:
         raise HTTPException(404, "Not found")
@@ -1949,6 +3003,7 @@ def link_trf_case(trf_id: int, payload: KVValue, request: Request, db: Session =
     t.case_code = case_code or None
     if case_code:
         _rekey_followup(db, f"trf:{t.ref}", case_code)
+        _push_trf_pdf_to_pgs_rows(case_code, t)
     db.commit()
     log_activity(db, "trf_link_case", f"{t.ref} → case {case_code or '(unlinked)'}", request=request)
     return _trf_summary(t)
@@ -2142,6 +3197,11 @@ def _emb_display(raw) -> str:
     return _EMB_ALIASES.get(_norm_name(raw), raw)
 
 def _sheet_rows(db: Session) -> list:
+    # Sheet sync is off in production now; the "sheet" data lives in IT's live PGS table instead.
+    # Read it the same way /api/store/embryomatrix-imported-cases does, or every follow-up sync
+    # here sees whatever (stale or empty) blob is still sitting in the DB's kv_store row.
+    if not settings.sheet_enabled and integration_client.configured():
+        return _it_pgs_cached()
     if time.time() - _sheet_cache["at"] > 60:
         row = db.get(KVStore, "embryomatrix-imported-cases")
         _sheet_cache["rows"] = [r for r in ((row.value if row else None) or []) if isinstance(r, dict) and not r.get("_stale")]
@@ -2171,9 +3231,15 @@ def _embryo_labels(raw: str) -> list:
 
 def _embryo_result(r: dict, label: str, gate: dict | None = None) -> str:
     tag = "".join(ch for ch in label.upper() if ch.isalnum())
-    d = (r.get("_embryoResults") or {}).get(tag)
+    embryo_results = r.get("_embryoResults")
+    d = (embryo_results or {}).get(tag)
     if not d:
-        return "No result"
+        # IT's live PGS rows are already one row per embryo: the result sits directly on the row
+        # itself, not nested under a sheet upload's per-embryo _embryoResults map.
+        if embryo_results is None and (r.get("conclusion") or r.get("qc")):
+            d = r
+        else:
+            return "No result"
     # A result from a file that needs approval stays hidden from the client until it is approved.
     if gate is not None and d.get("_fileId") in gate and f"{_clean_id(_field(r, 'patient name', 'patient'))}|{tag}" not in gate[d["_fileId"]]:
         return "No result"
@@ -2195,20 +3261,23 @@ def _month_of(tab: str) -> str:
     m = re.match(r"^\s*([A-Za-z]{3})[A-Za-z]*\s+(\d{4})", str(tab or ""))
     return f"{m.group(2)}-{_MONTHS[m.group(1).upper()]:02d}" if m and m.group(1).upper() in _MONTHS else ""
 
-def _sync_sheet_followups(db: Session, emb_name: str, client_name: str = "", loose: bool = False, client_user=None):
-    """Make sure every patient listed under this embryologist in the sample sheet has a follow-up record."""
+def _sync_sheet_followups(db: Session, emb_name: str = "", client_name: str = "", loose: bool = False, client_user=None, match_all: bool = False):
+    """Make sure every patient listed under this embryologist in the sample sheet has a follow-up record.
+    match_all=True skips the embryologist/client filter entirely - used for the staff-side catch-up sync,
+    since staff need every patient's record to exist, not just the ones an individual login has touched."""
     want, want_client = _norm_name(emb_name), _norm_name(client_name)
-    if not want and not want_client:
+    if not match_all and not want and not want_client:
         return
     cases: dict = {}
     gate = _approval_gate(db)
     for r in _sheet_rows(db):
-        canon = _canon_embryologist(_field(r, "embryologist name", "embryologist"))
-        by_name = bool(want) and (canon == want or (loose and want in canon))
-        by_client = bool(want_client) and (_client_sees(client_user, _field(r, "center name", "client"), _field(r, "hospital clinic name"), _field(r, "location"))
-                                           if client_user else want_client in _norm_name(_field(r, "center name", "hospital clinic name", "client")))
-        if not (by_name or by_client):
-            continue
+        if not match_all:
+            canon = _canon_embryologist(_field(r, "embryologist name", "embryologist"))
+            by_name = bool(want) and (canon == want or (loose and want in canon))
+            by_client = bool(want_client) and (_client_sees(client_user, _field(r, "center name", "client"), _field(r, "hospital clinic name"), _field(r, "location"))
+                                               if client_user else want_client in _norm_name(_field(r, "center name", "hospital clinic name", "client")))
+            if not (by_name or by_client):
+                continue
         patient = _field(r, "patient name", "patient")
         cid = _field(r, "case id") or _field(r, "sample id", "sample no", "box number")
         if not patient or not cid or _norm_name(cid) in ("NA", "N", "NONE"):
@@ -2251,8 +3320,11 @@ def _sync_sheet_followups(db: Session, emb_name: str, client_name: str = "", loo
     if added:
         db.commit()
 
+_followup_full_sync_at = 0.0
+
 @app.get("/api/followups")
 def list_followups(request: Request, db: Session = Depends(get_db)):
+    global _followup_full_sync_at
     user = request.state.user or {}
     if _is_external(user.get("role", "")):
         u = _session_user(user)
@@ -2265,6 +3337,15 @@ def list_followups(request: Request, db: Session = Depends(get_db)):
             except Exception as exc:
                 db.rollback()
                 print(f"Sheet follow-up sync failed for {u.username}: {exc}")
+    elif time.time() - _followup_full_sync_at > 300:
+        # Staff see the whole picture, not just the patients an external login happened to sync -
+        # catch every patient up at once (throttled; this walks every live PGS row).
+        _followup_full_sync_at = time.time()
+        try:
+            _sync_sheet_followups(db, match_all=True)
+        except Exception as exc:
+            db.rollback()
+            print(f"Full follow-up sync failed: {exc}")
     outs: dict[str, list] = {}
     for o in db.query(EmbryoOutcome).all():
         outs.setdefault(o.case_key, []).append(o)
@@ -2500,9 +3581,11 @@ def _client_api_create(*, username, email, password, client_name, client_branch,
         client_name=client_name or "", client_branch=client_branch or "",
         embryologist_name=embryologist_name or "", role=userstore.CLIENT_ROLE, actor=actor)
     try:
-        integration_client.insert_user(rec)
+        resp = integration_client.insert_user(rec)
     except integration_client.IntegrationError as ex:
         raise HTTPException(502, f"Could not create the client through the integration service: {ex}")
+    if isinstance(resp, dict) and resp.get("success") is False:
+        raise HTTPException(502, f"Could not create the client through the integration service: {resp.get('message') or resp}")
     if _on_it_client_db():
         # Connected to IT's PostgreSQL: the API insert populated it; read it back (gives the real id).
         return userstore.find_by_credentials(username, email or "") or userstore.UserView(
@@ -2533,9 +3616,11 @@ def _client_api_update(u, *, new_email, new_password, client_name, client_branch
         client_name=client_name or "", client_branch=client_branch or "",
         embryologist_name=embryologist_name or "", role=userstore.CLIENT_ROLE, actor=actor, user_id=u.id)
     try:
-        integration_client.update_user(rec)
+        resp = integration_client.update_user(rec)
     except integration_client.IntegrationError as ex:
         raise HTTPException(502, f"Could not update the client through the integration service: {ex}")
+    if isinstance(resp, dict) and resp.get("success") is False:
+        raise HTTPException(502, f"Could not update the client through the integration service: {resp.get('message') or resp}")
     if not _on_it_client_db():
         # Keep the local cache copy in step.
         changes = {"email": email, "client_name": client_name, "client_branch": client_branch,
@@ -2583,6 +3668,30 @@ def integration_batches(request: Request):
 def integration_sequence(request: Request):
     _require_lab_user(request)
     return _integration_call(integration_client.get_sequence_data)
+
+@app.post("/api/integration/batches/search")
+def integration_batches_search(payload: dict, request: Request):
+    """Filtered WGA batch search, backing the 'batches made' browser. Body: any of patient_name,
+    kit, run_id, instrument_id, instrument_name, embryo_tag (blank/missing = unfiltered)."""
+    _require_lab_user(request)
+    batch_filter_data = {k: str(v).strip() for k, v in (payload or {}).items() if str(v or "").strip()}
+    def _call():
+        resp = integration_client.get_batches_data_by_params(batch_filter_data)
+        rows = resp.get("response", []) if isinstance(resp, dict) and resp.get("success") else []
+        return _group_wga(rows)
+    return _integration_call(_call)
+
+@app.post("/api/integration/sequence/search")
+def integration_sequence_search(payload: dict, request: Request):
+    """Filtered sequencing search, backing the 'batches made' browser. Body: any of patient_name,
+    embryo_tag, kit, run_id, instrument_id, sequence_date (blank/missing = unfiltered)."""
+    _require_lab_user(request)
+    sequence_filter_data = {k: str(v).strip() for k, v in (payload or {}).items() if str(v or "").strip()}
+    def _call():
+        resp = integration_client.get_sequence_data_by_params(sequence_filter_data)
+        rows = resp.get("response", []) if isinstance(resp, dict) and resp.get("success") else []
+        return _group_seq(rows)
+    return _integration_call(_call)
 
 @app.post("/api/integration/samples/without-wga")
 def integration_samples_without_wga(request: Request, payload: dict = None):
@@ -2642,17 +3751,66 @@ def integration_embryologists(request: Request, username: str = "", email: str =
     _require_user_admin(request)
     return _integration_call(integration_client.get_embryologist_data, username, email, client_name)
 
+# Embryologist names confirmed by the team to be the same person: every spelling
+# (letters/digits only, upper case) -> the name to show. Kept in sync with the
+# frontend's copy of this table in app.js (EMBRYOLOGIST_ALIASES).
+EMBRYOLOGIST_ALIASES = {
+    "SINDHUJA": "SINDHUJA N S", "SINDHIYA": "SINDHUJA N S", "SINDHIYANS": "SINDHUJA N S",
+    "SIADHUDA": "SINDHUJA N S", "DRNSSINDHUJA": "SINDHUJA N S", "SINOHUJANS": "SINDHUJA N S",
+    "SINDHUJANS": "SINDHUJA N S",
+    "CHITRAKAMBIR": "CHITRA KAMBLE", "SNEHAHALDARKAR": "SNEHA HALDANKAR",
+    "SNEHAHALDAKAR": "SNEHA HALDANKAR", "HALDARKAR": "SNEHA HALDANKAR",
+    "JAYARAMANR": "JAYARAMAN", "RJAYARAMAN": "JAYARAMAN",
+    "RAJASHEKHARU": "RAJASHEKAR U", "RAJSHEKARU": "RAJASHEKAR U", "RAJASHEKAR": "RAJASHEKAR U",
+    "RAJASHEKHAR": "RAJASHEKAR U", "RAJSHEKAR": "RAJASHEKAR U", "RAJSHEKHAR": "RAJASHEKAR U",
+    "RAJASHEKHARV": "RAJASHEKAR U",
+    "NISHANTHSINGH": "NISHANTH SINGH", "NISHNTHSINGH": "NISHANTH SINGH", "NISHANTH": "NISHANTH SINGH",
+    "ARCHANAMANIKUE": "ARCHANA MANIKERE", "ARCHANAMANIKUR": "ARCHANA MANIKERE",
+    "ARCHANAMARIKERE": "ARCHANA MANIKERE",
+    "RAJPRIYAPANDIAN": "RAJ PRIYA PANDIAN", "RAJPRIYA": "RAJ PRIYA PANDIAN",
+    "UDAYKIRAN": "UDAY KIRAN", "UDAYAKIRAN": "UDAY KIRAN", "UDHAYKIRAN": "UDAY KIRAN",
+    "UADYAKIRAN": "UDAY KIRAN", "UDAYKIRAND": "UDAY KIRAN", "UDAYAKIRAND": "UDAY KIRAN",
+    "TEJANISHUKLA": "TEJASVI SHUKLA", "TEJASISHUKLA": "TEJASVI SHUKLA", "TEJASSHUKLA": "TEJASVI SHUKLA",
+    "TEJASWISHUKLA": "TEJASVI SHUKLA", "TEJASVISUKLA": "TEJASVI SHUKLA", "TEJASISURKCA": "TEJASVI SHUKLA",
+    "VIDYALAKSHMIRBHAT": "VIDYA LAKSHMI R BHAT", "VIDHYALAKSHMIRBHAT": "VIDYA LAKSHMI R BHAT",
+    "MADUSUDHAN": "MADHUSUDHAN RAO", "MADUSUDAN": "MADHUSUDHAN RAO", "MADUSUDANRAO": "MADHUSUDHAN RAO",
+    "MADHUSUDHAN": "MADHUSUDHAN RAO", "MADHUSUDAN": "MADHUSUDHAN RAO", "MADHUSUDANRAO": "MADHUSUDHAN RAO",
+    "MOHDABDAS": "MOHD AQDAS", "MOHDADDAS": "MOHD AQDAS", "MOHDABDOS": "MOHD AQDAS",
+}
+_EMB_KEY_RE = re.compile(r"[^A-Z0-9]")
+
+
+def _emb_key(name: str) -> str:
+    return _EMB_KEY_RE.sub("", (name or "").upper())
+
+
 @app.get("/api/embryologist-names")
 def embryologist_names(request: Request):
-    """Return sorted unique embryologist names from IT's PGS data, for the Add User autocomplete."""
+    """Return sorted unique embryologist names from IT's PGS data, for the Add User autocomplete.
+
+    Known misspellings/variants of the same person (see EMBRYOLOGIST_ALIASES, kept in sync
+    with the frontend's copy in app.js) are collapsed into one canonical name so the same
+    embryologist never appears twice in the dropdown.
+    """
     _require_user_admin(request)
     rows = _it_pgs_cached()
-    seen: dict = {}
+    by_key: dict = {}  # EMB_KEY -> {raw_name: count}
     for r in rows:
-        name = (r.get("embryologist name") or "").strip()
-        if name and name.lower() not in ("not assigned", "na", "n/a", ""):
-            seen[name] = seen.get(name, 0) + 1
-    names = sorted(seen.keys(), key=lambda n: (-seen[n], n))
+        raw = (r.get("embryologist name") or "").strip()
+        key = _emb_key(raw)
+        if not raw or key in ("NA", "NIL", "NONE", "BLANK", "TEST", ""):
+            continue
+        canonical = EMBRYOLOGIST_ALIASES.get(key)
+        bucket_key = canonical or key
+        bucket = by_key.setdefault(bucket_key, {})
+        label = canonical or raw
+        bucket[label] = bucket.get(label, 0) + 1
+    entries = []
+    for bucket_key, by_raw in by_key.items():
+        total = sum(by_raw.values())
+        label = sorted(by_raw.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+        entries.append((label, total))
+    names = [label for label, _ in sorted(entries, key=lambda e: (-e[1], e[0]))]
     return {"names": names}
 
 @app.get("/api/integration/file")
@@ -2863,27 +4021,6 @@ def client_assignment_audit(request: Request, db: Session = Depends(get_db)):
         "registered_clients": [{"username": u.username, "brand": u.client_name, "branch": u.client_branch} for u in client_users],
     }
 
-@app.get("/api/embryologist-links")
-def embryologist_links(request: Request, db: Session = Depends(get_db)):
-    """Which sheet embryologist name each embryologist login sees the embryos of."""
-    return [{"username": u.username, "email": u.email or "", "name": u.embryologist_name or "", "client": u.client_name or ""} for u in userstore.list_embryologists()]
-
-@app.post("/api/embryologist-links")
-def set_embryologist_link(payload: dict, request: Request, db: Session = Depends(get_db)):
-    name = str(payload.get("username", "")).strip().lower()
-    email = str(payload.get("email", "")).strip()
-    u = userstore.find_by_credentials(name, email) if email else userstore.find_by_username(name)
-    if not u or not u.is_client:
-        raise HTTPException(404, "No such embryologist login")
-    client_name = str(payload.get("client", "")).strip()[:120] or None
-    u = userstore.update(u.username, {
-        "embryologist_name": str(payload.get("name", "")).strip()[:120] or None,
-        "client_name": client_name,
-        "client_branch": (str(payload.get("branch", "")).strip()[:120] or None) if client_name else None,
-    }, u.email or "")
-    log_activity(db, "followup_save", f"Login {u.username} linked to embryologist '{u.embryologist_name or '—'}' / centre '{u.client_name or '—'}'", request=request)
-    return {"username": u.username, "name": u.embryologist_name or "", "client": u.client_name or ""}
-
 @app.post("/api/followups/bulk")
 def bulk_followups(payload: dict, request: Request, db: Session = Depends(get_db)):
     """Team lead / admin: start follow-ups for many patients at once (e.g. every patient of one embryologist)."""
@@ -2930,20 +4067,25 @@ def _sync_followup_to_it(case_key: str, f, outs: list, username: str) -> None:
         emb_name = (row.get("embryo name") or "").strip().lower()
         o = out_map.get(emb_name)
         share = share_map.get(_norm_name(row.get("embryo name") or ""), "")
+        payload = {
+            "id":                   it_id,
+            "followup_contact":     f.contact_name or "",
+            "followup_phone_email": f.contact_detail or "",
+            "followup_state":       f.state or "",
+            "followup_note":        f.note or "",
+            "followup_updated_at":  now,
+            "current_outcome":      (o.status if o else "") or "",
+            "current_outcome_date": (o.event_date if o else "") or "",
+            "team_visibility":      share,
+            "last_updated_by":      username,
+            "last_updated_at":      now,
+        }
         try:
-            integration_client.update_nipgs_sample_data({
-                "id":                   it_id,
-                "followup_contact":     f.contact_name or "",
-                "followup_phone_email": f.contact_detail or "",
-                "followup_state":       f.state or "",
-                "followup_note":        f.note or "",
-                "followup_updated_at":  now,
-                "current_outcome":      (o.status if o else "") or "",
-                "current_outcome_date": (o.event_date if o else "") or "",
-                "team_visibility":      share,
-                "last_updated_by":      username,
-                "last_updated_at":      now,
-            })
+            resp = integration_client.update_nipgs_sample_data(payload)
+            if not (isinstance(resp, dict) and resp.get("success", True)):
+                logging.getLogger(__name__).warning(
+                    "IT followup sync REJECTED for _it_id=%s case=%s payload=%s response=%s",
+                    it_id, case_key, json.dumps(payload), json.dumps(resp))
         except Exception:
             logging.getLogger(__name__).exception("IT followup sync failed for _it_id=%s case=%s", it_id, case_key)
 
@@ -3070,7 +4212,7 @@ def list_trf_files_for_sync(since_id: int = 0, db: Session = Depends(get_db)):
 def list_sample_trf_files_for_sync(db: Session = Depends(get_db)):
     """For the lab-PC sync script: TRFs attached in Add sample, filed with the other TRFs under the sample ID and patient name."""
     out, seen = [], {}
-    for r in db.query(SampleTrf).order_by(SampleTrf.id).all():
+    for r in db.query(SampleTrf).filter(SampleTrf.file_path != "").order_by(SampleTrf.id).all():
         seen[r.sample_id] = n = seen.get(r.sample_id, 0) + 1  # a second file for the same sample gets _2, _3...
         base = _safe_name(f"{r.sample_id}_{r.patient_name}")
         out.append({"id": r.id, "ref": r.sample_id, "patient": r.patient_name, "url": f"/uploads/{r.file_path}",
@@ -3147,6 +4289,155 @@ async def _startup_sheet_sync():
             db.close()
         await _background_sheet_sync()
     _background_tasks.add(asyncio.create_task(first_then_periodic()))
+
+@app.get("/api/_diag/embryo-tag-fix-batch")
+def _diag_embryo_tag_fix_batch(request: Request, limit: int = 20):
+    """One-off, temporary: correct IT's embryo_name field (currently the combined sibling string,
+    e.g. "UB-1,2,3,4", on every row of a sample) back to the individual tag our own
+    pgs_nipgs_embryo_import.csv always had per row (e.g. "UB2"), matched by IT's own row id - not
+    by name, since the name is exactly what's ambiguous. Verifies a small batch first: pushes
+    `limit` rows via update_nipgs_sample_data, then re-fetches fresh from IT to show whether the
+    write actually stuck (that endpoint is documented as follow-up-fields-only, so embryo_name may
+    be silently ignored - this is exactly what we're checking). To be removed once the real fix is
+    confirmed and the full run is done."""
+    user = _require_lab_user(request)
+    csv_path = Path(__file__).resolve().parent.parent.parent / "pgs_nipgs_embryo_import.csv"
+    if not csv_path.exists():
+        raise HTTPException(404, f"CSV not found at {csv_path}")
+    import csv as _csv
+    csv_rows = {}
+    with open(csv_path, newline="") as f:
+        for row in _csv.DictReader(f):
+            try:
+                csv_rows[int(row["id"])] = row
+            except (KeyError, ValueError):
+                continue
+    rows = _it_pgs_cached(force=True)
+    candidates = []
+    for r in rows:
+        it_id = r.get("_it_id")
+        if not it_id or not str(it_id).isdigit():
+            continue
+        csvr = csv_rows.get(int(it_id))
+        if not csvr:
+            continue
+        correct_tag = (csvr.get("embryo_tag") or "").strip()
+        current = (r.get("embryo name") or "").strip()
+        if correct_tag and correct_tag != current:
+            candidates.append({"it_id": it_id, "patient": r.get("patient name"), "sample_id": r.get("sample id"),
+                               "before": current, "correct": correct_tag})
+    candidates.sort(key=lambda c: int(c["it_id"]))
+    batch = candidates[:max(0, limit)]
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    by = (user or {}).get("username") or ""
+    results = []
+    for c in batch:
+        payload = {"id": c["it_id"], "embryo_name": c["correct"], "last_updated_by": by, "last_updated_at": now}
+        try:
+            resp = integration_client.update_nipgs_sample_data(payload)
+        except Exception as exc:
+            resp = {"success": False, "message": str(exc)}
+        results.append({**c, "response": resp})
+    fresh = _it_pgs_cached(force=True)
+    fresh_by_id = {r.get("_it_id"): r for r in fresh}
+    for item in results:
+        fr = fresh_by_id.get(item["it_id"])
+        item["now"] = (fr.get("embryo name") or "").strip() if fr else None
+        item["stuck"] = item["now"] == item["correct"]
+    return {
+        "total_rows_needing_fix": len(candidates),
+        "batch_size": len(batch),
+        "stuck_count": sum(1 for r in results if r["stuck"]),
+        "results": results,
+    }
+
+#: Sample IDs where every one of its embryo rows in IT's live PGS table was confirmed to have a
+#: cross-patient result (the result-matching script's patient-name-only fallback borrowed a
+#: different, unrelated real patient's result because this exact sample_id has no original lab
+#: file in our indexed result folders at all - verified 2026-12-09, see conversation). Safe to blank
+#: by patient_name+embryo_name because ALL rows sharing that match are wrong - there is no correct
+#: sibling row that could be collaterally wiped.
+_WRONG_RESULT_WHOLE_SAMPLE_IDS = {
+    "AND25720037414", "ACL0000004835", "CHM0000048126", "RMM0000001838",
+    "AMB0000015102", "DCC0000008291", "ADK0000007447", "MDU0000057367",
+    # Second batch (2026-12-10): single-embryo samples where IT's live value disagrees with our own
+    # already-approved, file-verified local record (the opposite direction from the first batch -
+    # here IT has a stale/wrong value and we already hold the correct one, just never pushed). Also
+    # safe to whole-group-blank: embryo_name on each of these is a single tag, not a combined list,
+    # so there is no sibling row to collaterally wipe.
+    "AMB0000005306", "ADK0000000308", "AMB0000006301", "AMB0000006394", "AMB0000006207",
+    "AMB0000006979", "AMB0000006951", "HYP0000000438", "AMB0000006570", "AMB0000009085",
+    "DCC0000004290", "AMB0000009159", "DCC0000004291", "DCC0000004145",
+}
+_WRONG_RESULT_BLANK_FIELDS = [
+    "karyotype", "pgta_result", "qc", "gender", "sex_chromosome", "autosomes",
+    "karyotype_normal_wf", "mapd", "mtcopy", "unique_reads", "bincv", "cnvmergecv", "cnvpq",
+]
+
+@app.get("/api/_diag/blank-wrong-results")
+def _diag_blank_wrong_results(request: Request, execute: bool = False, only_sample: str = "",
+                              fields: str = "", blank_as: str = "empty"):
+    """One-off, temporary: blank the result fields IT's live PGS table currently shows for the 8
+    sample_ids in _WRONG_RESULT_WHOLE_SAMPLE_IDS - every embryo row under each of these samples was
+    confirmed (not just suspected) to carry a different real patient's result, borrowed by
+    pgs_build_per_embryo.py's patient-name-only fallback match, because these exact sample_ids have
+    no original lab result file anywhere in our indexed Pgs/NIPGS/Embryosure folders. Matched by
+    patient_name+embryo_name (update_bulk_data's only matching key) - safe here specifically because
+    every row sharing that match for these 8 samples is wrong, so there is no correct sibling to
+    collaterally blank. Does NOT touch the other ~11 rows found in mixed samples (where some
+    siblings are correct) - those need a different, per-row mechanism, not this one.
+    execute=false (default): preview only, no write. execute=true: performs the write, then
+    re-fetches fresh from IT to confirm it stuck. only_sample: limit to one sample_id, for a small
+    controlled test. fields: comma-separated subset of _WRONG_RESULT_BLANK_FIELDS to send (default:
+    all of them) - used to isolate which field IT's insert rejects. blank_as: "empty" sends "" for
+    every field; "null" sends JSON null instead (some DB columns reject "" on a numeric column but
+    accept NULL)."""
+    user = _require_lab_user(request)
+    rows = _it_pgs_cached(force=True)
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    by = (user or {}).get("username") or ""
+    target_sids = {only_sample.strip().upper()} if only_sample.strip() else _WRONG_RESULT_WHOLE_SAMPLE_IDS
+    send_fields = [f.strip() for f in fields.split(",") if f.strip()] or _WRONG_RESULT_BLANK_FIELDS
+    blank_value = None if blank_as == "null" else ""
+    groups = []
+    for sid in sorted(target_sids):
+        matches = [r for r in rows if _clean_id(r.get("sample id")) == sid]
+        if not matches:
+            groups.append({"sample_id": sid, "error": "no matching IT row found", "row_count": 0})
+            continue
+        patient_name = matches[0].get("patient name")
+        embryo_name = matches[0].get("embryo name")
+        before = [{"it_id": r.get("_it_id"), "embryo_tag_slot": r.get("embryo name"),
+                   "karyotype": r.get("karyotype"), "pgta_result": r.get("pgta_result")} for r in matches]
+        groups.append({
+            "sample_id": sid, "row_count": len(matches),
+            "patient_name": patient_name, "embryo_name": embryo_name, "before": before,
+        })
+    if not execute:
+        return {"mode": "preview", "groups": groups, "send_fields": send_fields, "blank_as": blank_as}
+    payload = []
+    for g in groups:
+        if g.get("error"):
+            continue
+        entry = {f: blank_value for f in send_fields}
+        entry.update({"patient_name": g["patient_name"], "embryo_name": g["embryo_name"],
+                      "last_updated_by": by, "last_updated_at": now})
+        payload.append(entry)
+    try:
+        resp = integration_client.update_bulk_data(payload)
+    except Exception as exc:
+        resp = {"success": False, "message": str(exc)}
+    fresh = _it_pgs_cached(force=True)
+    fresh_by_id = {r.get("_it_id"): r for r in fresh}
+    for g in groups:
+        if g.get("error"):
+            continue
+        g["after"] = [{"it_id": b["it_id"],
+                       "karyotype": (fresh_by_id.get(b["it_id"]) or {}).get("karyotype"),
+                       "pgta_result": (fresh_by_id.get(b["it_id"]) or {}).get("pgta_result")}
+                      for b in g["before"]]
+        g["blanked"] = all(not a["karyotype"] and not a["pgta_result"] for a in g["after"])
+    return {"mode": "executed", "response": resp, "payload_sent": payload, "groups": groups}
 
 @app.on_event("startup")
 async def _startup_log_retention():
