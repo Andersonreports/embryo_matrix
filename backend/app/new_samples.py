@@ -11,12 +11,19 @@ from threading import Lock
 from . import edits_sheet
 
 LOG_PATH = Path(__file__).parent / "data" / "new_samples.json"
-_lock = Lock()
+# _file_lock: only ever held for a plain read-modify-write of new_samples.json - never for a
+# network call, so add() (and a bulk-add loop calling it many times in a row) is always fast.
+# _push_lock: serializes retry_pending()'s own push loop against itself (so two overlapping
+# calls - e.g. one per sample in a bulk add - don't both push the same unsent row at once);
+# it is never held while add() runs, so a slow/stuck sheet push can no longer block new saves.
+_file_lock = Lock()
+_push_lock = Lock()
 
 # (form key, sheet header) - the order of the columns the sheet gets when a header is missing
 FIELDS = [
     ("sampleId", "Sample ID"), ("patient", "Patient Name"), ("embryos", "Number of Embryos"),
     ("embryo", "Embryo Name"), ("test", "Test Name"), ("receivedDate", "Date Sample Received"),
+    ("receivedBy", "Received by"),
     ("biopsyDate", "Date of Biopsy"), ("client", "Client"), ("center", "Center Name"), ("embryologist", "Embryologist Name"),
     ("controlTag", "Controls (WGA/Seq Controls)"), ("emptyTubes", "Empty Tubes"), ("trfReceived", "Date TRF Received"), ("remarks", "Remarks"),
 ]
@@ -50,22 +57,36 @@ def _body(entry: dict) -> dict:
 
 
 def retry_pending() -> int:
-    """Send every unsent sample, oldest first; returns how many are still waiting."""
+    """Send every unsent sample, oldest first; returns how many are still waiting. The network
+    push itself runs with no file lock held, so a concurrent add() is never blocked behind it;
+    the final save reloads fresh first and only patches the rows this call actually pushed, so
+    an add() that happened while the push was in flight is never clobbered."""
     if not edits_sheet.configured():
-        return len([e for e in _load() if not e.get("sent")])
-    with _lock:
-        items = _load()
+        with _file_lock:
+            return len([e for e in _load() if not e.get("sent")])
+    with _push_lock:
+        with _file_lock:
+            items = _load()
+        sent_ids, err_id, err_msg = [], None, ""
         for e in items:
             if e.get("sent"):
                 continue
             try:
                 edits_sheet._post(_body(e))
-                e["sent"], e["error"] = True, ""
+                sent_ids.append(e["id"])
             except Exception as ex:
-                e["error"] = str(ex)
+                err_id, err_msg = e["id"], str(ex)
                 break
-        _save(items)
-        return len([e for e in items if not e.get("sent")])
+        with _file_lock:
+            items = _load()
+            by_id = {e["id"]: e for e in items}
+            for sid in sent_ids:
+                if sid in by_id:
+                    by_id[sid]["sent"], by_id[sid]["error"] = True, ""
+            if err_id in by_id:
+                by_id[err_id]["error"] = err_msg
+            _save(items)
+            return len([e for e in items if not e.get("sent")])
 
 
 def _key(sample_id, embryo) -> str:
@@ -77,7 +98,7 @@ def add(values: dict, names: list, user: str) -> dict:
     when an embryo of this Sample ID was already added, or a name repeats in the form."""
     names = [str(n or "").strip() for n in names] or [""]
     now = datetime.now()
-    with _lock:
+    with _file_lock:
         items = _load()
         have = {_key(e["values"].get("sampleId"), e["values"].get("embryo")) for e in items}
         seen, dup = set(), []
