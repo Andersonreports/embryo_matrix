@@ -75,7 +75,27 @@ def create(kind: str, meta: dict, kit: dict, samples: list, user: str) -> dict:
     rows = [{k: _clean(s.get(k)) for k in keys} for s in samples[:400]]
     for i, r in enumerate(rows):
         r["sno"] = str(i + 1)
-    now = datetime.now()
+    # These columns are NOT NULL once the batch reaches IT's database; the push there runs in a
+    # background thread and a failure is never shown to the user (just recorded on itError), so a
+    # blank one here would otherwise look like a successful batch that silently never arrives at IT.
+    kit = kit or {}
+    required_meta = ["instrument", "instrumentId"] + (["date", "operator"] if kind == "seq" else [])
+    for k in required_meta:
+        if not meta.get(k):
+            raise ValueError(f"{dict(META[kind])[k]} is required")
+    if not meta["instrumentId"].isdigit():
+        raise ValueError("Instrument ID must be a number")
+    for k in ("name", "manufacturer", "lot", "expiry", "qty", "preparedBy", "checkedBy"):
+        if not _clean(kit.get(k)):
+            raise ValueError(f"{dict(KIT)[k]} is required")
+    for r in rows:
+        if kind == "wga" and not r["sampleType"]:
+            raise ValueError("Sample type is required")
+        if not r["index"]:
+            raise ValueError("Barcode / index is required for every sample")
+        if kind == "seq" and not r["pool"]:
+            raise ValueError("Pool number is required for every sample")
+    now = datetime.now(integration_client._IST)
     with _lock:
         items = _load()
         if any(b["kind"] == kind and b["meta"]["batchNo"].lower() == meta["batchNo"].lower() for b in items):
@@ -109,7 +129,7 @@ def push_to_integration(batch_id: str) -> None:
         items = _load()
         cur = next((x for x in items if x["id"] == batch_id), None)
         if cur:
-            cur["itSentAt"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            cur["itSentAt"] = integration_client._ist_now_str()[:16]
             cur["itSent"] = sent
             cur["itError"] = "; ".join(errors)[:500]
             _save(items)
@@ -154,7 +174,7 @@ def add_sample(batch_id: str, sample: dict, user: str) -> dict:
         b.setdefault("samples", []).append(row)
         for i, r in enumerate(b["samples"]):
             r["sno"] = str(i + 1)
-        b["samplesEditedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        b["samplesEditedAt"] = integration_client._ist_now_str()[:16]
         b["samplesEditedBy"] = user
         if not b.get("imported"):
             b["sent"], b["error"] = False, ""
@@ -490,7 +510,7 @@ def apply_results(data: bytes, user: str) -> dict:
             if kind == "wga" and any(s.get(k, "") != before[k] for k in before):
                 changed.append(s)
         b["sent"], b["error"] = False, ""
-        b["resultsAt"], b["resultsBy"] = datetime.now().strftime("%Y-%m-%d %H:%M"), user
+        b["resultsAt"], b["resultsBy"] = integration_client._ist_now_str()[:16], user
         _save(items)
     threading.Thread(target=retry_pending, daemon=True).start()
     _push_async(b["id"])

@@ -32,6 +32,13 @@ from .clients import resolve_client, directory as client_directory
 from sqlalchemy import inspect, text
 import mimetypes
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+def _ist_now_str() -> str:
+    """Now, in IST (not UTC) - every created_at/last_updated_at timestamp this app sends to IT
+    must be in IST, since that's the timezone every other date in the lab's data already is."""
+    return datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
+
 Base.metadata.create_all(bind=engine)
 
 from .migrations import run as _run_migrations
@@ -527,6 +534,13 @@ def _iso_to_dmy_dash(dt: str) -> str:
         return f"{d}-{m}-{y}"
     return ""
 
+def _iso_dt_to_dmy_dash(dt: str) -> str:
+    """'2027-12-20 18:30:00' -> '20-12-2027 18:30:00' (registry date format, time kept as-is -
+    IT stores it IST already, see _ist_now_str/CELL_EDIT_TO_IT)."""
+    s = str(dt or "")
+    d = _iso_to_dmy_dash(s)
+    return f"{d} {s[11:]}".strip() if d else ""
+
 def _batchno_date(bn: str) -> str:
     """Extract processing date from batch numbers like PGS-025-16102026 → '16.10.2026'.
     Returns '' when no 8-digit date suffix is found (e.g. ES-4)."""
@@ -717,6 +731,8 @@ def _build_pgs_rows(rows: list) -> list:
             "bincv":                 str(r.get("bincv") or ""),
             "cnvmergecv":            str(r.get("cnvmergecv") or ""),
             "cnvpq":                 str(r.get("cnvpq") or ""),
+            "created at":            _iso_dt_to_dmy_dash(r.get("created_at") or ""),
+            "last updated at":       _iso_dt_to_dmy_dash(r.get("last_updated_at") or ""),
         })
     return out
 
@@ -1104,7 +1120,7 @@ def _sync_result_to_it(f: dict, keys: set, username: str) -> None:
             "IT result sync skipped for file=%s: no 'fields' data on this result file at all", f.get("id"))
         return
     rows = _it_pgs_cached()
-    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    now = _ist_now_str()
     entries = []
     for key in keys:
         patch = fields_map.get(key) or {}
@@ -1438,7 +1454,7 @@ def _new_sample_it_rows(values: dict, names: list, by: str = "Unknown", for_bulk
     insert_bulk_pgs_nipgs_sample_data expect - this is the patient -> per-embryo-row expansion
     that both the single and bulk Add Sample endpoints share. created_by/created_at/last_updated_by/
     last_updated_at are sent to IT but never shown in the Add Sample form - by is whoever submitted it."""
-    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    now = _ist_now_str()
     rows = []
     for tag in names:
         sample_data = {}
@@ -1892,7 +1908,7 @@ async def upload_sample_trf(request: Request, sampleId: str = Form(...), patient
     v = entries[0]["values"] if entries else {}
     tags = [e["values"].get("embryo", "").strip() for e in entries if e["values"].get("embryo", "").strip()]
     pat = pat or v.get("patient", "")
-    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    now = _ist_now_str()
     try:
         existing = _find_matching_trf_row(pat, tags, v.get("center", ""), v.get("test", ""), v.get("embryologist", ""))
         it_trf_id = str(existing["id"]) if existing and existing.get("id") is not None else None
@@ -2025,7 +2041,7 @@ def _push_cell_edit_to_it(sample_id: str, embryo: str, column: str, value: str, 
     v = _dmy_dash_to_iso(value) if column in CELL_EDIT_DATE_COLUMNS else value
     payload = {
         "id": it_id, it_field: _it_blankable_value(it_field, v), "last_updated_by": username,
-        "last_updated_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+        "last_updated_at": _ist_now_str(),
     }
     try:
         resp = integration_client.update_nipgs_sample_data(payload)
@@ -2482,7 +2498,7 @@ def _push_trf_submit_to_it(db: Session, t: TrfSubmission) -> None:
         return
     d = t.data or {}
     embryo_name, embryo_grade = _trf_it_embryo_fields(d)
-    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    now = _ist_now_str()
     by = t.submitted_by or "clinic"
     payload = {
         "date_of_biopsy": d.get("biopsyDate") or None,
@@ -2535,7 +2551,7 @@ def _push_trf_status_to_it(t: TrfSubmission, status: str, username: str) -> None
         logging.getLogger(__name__).warning(
             "Skipping IT TRF status sync for %s: no it_trf_id (insert never returned a row id)", t.ref)
         return
-    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    now = _ist_now_str()
     payload = {
         "id": t.it_trf_id,
         "is_approved": status == "Approved",
@@ -4030,7 +4046,7 @@ def _sync_followup_to_it(case_key: str, f, outs: list, username: str) -> None:
     out_map = {(o.embryo_label or "").strip().lower(): o for o in outs}
     # Build share map: normalised embryo label → "Yes"/"No" from local embryo list
     share_map = {_norm_name((e.get("label") or "")): e.get("share", "") for e in (f.embryos or [])}
-    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    now = _ist_now_str()
     for row in matching:
         it_id = row.get("_it_id")
         if not it_id:
@@ -4197,6 +4213,13 @@ _last_manual_sync = 0.0
 
 @app.post("/api/sync-sheet")
 def sync_sheet_now(request: Request, db: Session = Depends(get_db), force: bool = False):
+    if force:
+        # The registry's own data (IT's PGS/NIPGS rows, WGA/seq batch lookups) is cached for 5
+        # minutes (see _it_pgs_cached) - the sheet sync below has nothing to do with that cache,
+        # so "Refresh now" was only ever busting the (now-disabled) sheet sync, never this. Bust
+        # it here too so a manual refresh is always immediate, not a wait-out-the-TTL.
+        _it_pgs_cache.clear()
+        _it_batch_cache.clear()
     if not settings.sheet_enabled:
         # Sheet is cut (API-only mode): report a clean, error-free status so no "sync error" banner shows.
         return {"errors": 0, "changed": False, "disabled": True, "sources": 0}
@@ -4299,7 +4322,7 @@ def _diag_embryo_tag_fix_batch(request: Request, limit: int = 20):
                                "before": current, "correct": correct_tag})
     candidates.sort(key=lambda c: int(c["it_id"]))
     batch = candidates[:max(0, limit)]
-    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    now = _ist_now_str()
     by = (user or {}).get("username") or ""
     results = []
     for c in batch:
@@ -4365,7 +4388,7 @@ def _diag_blank_wrong_results(request: Request, execute: bool = False, only_samp
     accept NULL)."""
     user = _require_lab_user(request)
     rows = _it_pgs_cached(force=True)
-    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    now = _ist_now_str()
     by = (user or {}).get("username") or ""
     target_sids = {only_sample.strip().upper()} if only_sample.strip() else _WRONG_RESULT_WHOLE_SAMPLE_IDS
     send_fields = [f.strip() for f in fields.split(",") if f.strip()] or _WRONG_RESULT_BLANK_FIELDS

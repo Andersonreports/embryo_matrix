@@ -1,8 +1,9 @@
 """Client for the IT team's genetics integration service (https://integration.andrsn.in).
 
 IT built these endpoints to the requirements we gave them; this module is the one place the rest of
-the app calls them. It mirrors the EmbryoMatrix.postman_collection.json IT supplied: 14 endpoints
-under /genetics/* plus /report/get_genetics_file_viewer.
+the app calls them. It mirrors EmbryoMatrix.postman_collection.json (14 endpoints under /genetics/*
+plus /report/get_genetics_file_viewer) plus the 3 added in "EmbryoMatrix Updated API.postman_collection
+1.json": insert_pgs_nipgs_sample_data_single, insert_bulk_pgs_nipgs_sample_data, upload_genetics_file.
 
 DORMANT UNTIL CONFIGURED. The whole integration is inert unless INTEGRATION_ENABLED=true AND auth is
 set in backend/.env (service credentials, or a static token). Until then configured() is False, every
@@ -29,13 +30,22 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 from .config import settings
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+def _ist_now_str() -> str:
+    """Now, in IST - every created_at/last_updated_at this client sends to IT must be IST,
+    not whatever timezone the server process happens to be running in."""
+    return datetime.now(_IST).strftime("%Y-%m-%d %H:%M:%S")
 
 log = logging.getLogger(__name__)
 
@@ -151,35 +161,38 @@ def _conn_reason(ex: Exception) -> str:
     return str(getattr(ex, "reason", None) or ex) or ex.__class__.__name__
 
 
-def _send(method: str, url: str, data: bytes | None, token: str, timeout: int | None = None):
+def _send(method: str, url: str, data: bytes | None, token: str, timeout: int | None = None,
+          content_type: str | None = None):
     """One raw HTTP call with the given bearer token. Returns (body_bytes, content_type) or lets the
     urllib error propagate so the caller can decide whether to refresh-and-retry."""
     headers = {"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT}
     if data is not None:
-        headers["Content-Type"] = "application/json"
+        headers["Content-Type"] = content_type or "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
     with urllib.request.urlopen(req, timeout=timeout or TIMEOUT) as resp:
         return resp.read(), resp.headers.get("Content-Type", "")
 
 
-def _request(method: str, path: str, *, json_body: dict | None = None, params: dict | None = None,
+def _request(method: str, path: str, *, json_body: dict | None = None, data: bytes | None = None,
+             content_type: str | None = None, params: dict | None = None,
              expect_json: bool = True, timeout: int | None = None):
     """Make one call to the integration service. Returns parsed JSON (expect_json) or (bytes, content_type).
     Raises IntegrationError on any problem. Does NOT check configured() - callers that run unconditionally
     (the proxy routes) surface a clear 'not configured' error; best-effort callers guard with configured().
-    On a 401 with a minted (non-static) token the token is force-refreshed and the call retried once."""
+    On a 401 with a minted (non-static) token the token is force-refreshed and the call retried once.
+    Pass json_body for a JSON POST, or raw data + content_type for anything else (e.g. multipart)."""
     if not (settings.integration_base_url and _has_auth()):
         raise IntegrationError("Integration service is not configured (set INTEGRATION_BASE_URL and either "
                                "INTEGRATION_USERNAME/INTEGRATION_PASSWORD or INTEGRATION_TOKEN in backend/.env)")
     url = _url(path, params)
-    data = json.dumps(json_body).encode("utf-8") if json_body is not None else None
+    body = json.dumps(json_body).encode("utf-8") if json_body is not None else data
     can_refresh = not settings.integration_token.strip()  # only minted tokens can be refreshed
     try:
-        body, ctype = _send(method, url, data, _bearer_token(), timeout)
+        resp_body, ctype = _send(method, url, body, _bearer_token(), timeout, content_type)
     except urllib.error.HTTPError as ex:
         if ex.code == 401 and can_refresh:
             try:
-                body, ctype = _send(method, url, data, _bearer_token(force_refresh=True), timeout)
+                resp_body, ctype = _send(method, url, body, _bearer_token(force_refresh=True), timeout, content_type)
             except urllib.error.HTTPError as ex2:
                 raise IntegrationError(_http_detail(method, path, ex2))
             except OSError as ex2:  # URLError, socket timeout, other connectivity errors
@@ -189,11 +202,27 @@ def _request(method: str, path: str, *, json_body: dict | None = None, params: d
     except OSError as ex:  # URLError (incl. its .reason), TimeoutError, other connectivity errors
         raise IntegrationError(f"{method} {path} -> could not reach integration service: {_conn_reason(ex)}")
     if not expect_json:
-        return body, ctype
+        return resp_body, ctype
     try:
-        return json.loads(body.decode("utf-8"))
+        return json.loads(resp_body.decode("utf-8"))
     except ValueError:
         raise IntegrationError(f"{method} {path} -> expected JSON, got {ctype or 'unknown content'}")
+
+
+def _multipart_encode(fields: dict, file_field: str, filename: str, file_bytes: bytes,
+                      file_content_type: str) -> tuple[bytes, str]:
+    """Build a multipart/form-data body (stdlib only, no requests dependency). Returns (body, boundary)."""
+    import uuid as _uuid
+    boundary = f"EmbryoMatrixBoundary{_uuid.uuid4().hex}"
+    parts = []
+    for k, v in fields.items():
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8"))
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+        f'Content-Type: {file_content_type}\r\n\r\n'.encode("utf-8") + file_bytes + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), boundary
 
 
 # ---------------------------------------------------------------------------
@@ -215,6 +244,19 @@ def _maybe_int(v):
         return int(f) if f.is_integer() else s
     except (TypeError, ValueError):
         return s
+
+
+def _iso_date(v) -> str:
+    """Our batch/sheet date fields are written dd.mm.yyyy (kit expiry) or dd-mm-yyyy (biopsy/received),
+    but IT's columns are plain SQL dates - sending either as-is causes a Postgres
+    "date/time field value out of range" error. Converts either separator to yyyy-mm-dd; anything
+    already ISO (or unparseable) passes through unchanged."""
+    s = _s(v)
+    m = re.fullmatch(r"(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{4})", s)
+    if m:
+        d, mo, y = m.groups()
+        return f"{y}-{int(mo):02d}-{int(d):02d}"
+    return s
 
 
 def _dt(v) -> str:
@@ -264,6 +306,27 @@ def get_sequence_data() -> dict:
     return _request("GET", "/genetics/get_sequence_data")
 
 
+def get_batches_data_by_params(batch_filter_data: dict) -> dict:
+    """Filtered WGA batch rows. batch_filter_data keys (all optional, blank/absent = no filter on that
+    field): patient_name, kit, run_id, instrument_id, instrument_name, embryo_tag."""
+    return _request("POST", "/genetics/get_batches_data_by_params",
+                    json_body={"batch_filter_data": batch_filter_data})
+
+
+def get_sequence_data_by_params(sequence_filter_data: dict) -> dict:
+    """Filtered sequencing rows. sequence_filter_data keys (all optional): patient_name, embryo_tag,
+    kit, run_id, instrument_id, sequence_date."""
+    return _request("POST", "/genetics/get_sequence_data_by_params",
+                    json_body={"sequence_filter_data": sequence_filter_data})
+
+
+def update_bulk_data(nipgs_sample_data: list) -> dict:
+    """Update several NIPGS/PGS rows at once, each entry matched by patient_name + embryo_name (not by
+    id) with whichever other fields are being changed (e.g. run_id, kit, instrument_id,
+    instrument_name, is_approved)."""
+    return _request("POST", "/genetics/update_bulk_data", json_body={"nipgs_sample_data": nipgs_sample_data})
+
+
 def get_nipgs_sample_data() -> dict:
     """Full PGS/NIPGS sample list (all rows, no client filter). POST with empty body."""
     return _request("POST", "/genetics/get_nipgs_sample_data", json_body={})
@@ -276,6 +339,84 @@ def update_nipgs_sample_data(nipgs_sample_data: dict) -> dict:
     current_outcome, current_outcome_date, last_updated_by, last_updated_at."""
     return _request("POST", "/genetics/update_nipgs_sample_data",
                     json_body={"nipgs_sample_data": nipgs_sample_data})
+
+
+# A 1x1 transparent PNG, used when a new sample has no embryo photo yet - confirmed live (2026-12-07)
+# that insert_pgs_nipgs_sample_data_single's "imagefile" part can't be empty: an empty file crashes
+# the endpoint with a 500 "Internal server error" before it even validates sample_data.
+_PLACEHOLDER_IMAGE = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+
+
+def insert_pgs_nipgs_sample_data_single(sample_data: dict, file_bytes: bytes | None = None, filename: str = "",
+                                        content_type: str = "application/octet-stream") -> dict:
+    """Create one new PGS/NIPGS sample row in IT's table (new sample registration via API).
+    IT changed this endpoint (2026-12) from a JSON body to multipart/form-data: the sample fields go
+    in a 'sample_data' text field as a JSON string, alongside an 'imagefile' attachment that must be
+    non-empty (see _PLACEHOLDER_IMAGE above). (Unlike update_trf_sample_data, whose text field is named
+    'upload_data' - confirmed live: this endpoint rejects 'upload_data' with "sample_data is required".)"""
+    fields = {"sample_data": json.dumps(sample_data)}
+    body, boundary = _multipart_encode(fields, "imagefile", filename or "placeholder.png",
+                                       file_bytes or _PLACEHOLDER_IMAGE,
+                                       content_type if file_bytes else "image/png")
+    return _request("POST", "/genetics/insert_pgs_nipgs_sample_data_single", data=body,
+                    content_type=f"multipart/form-data; boundary={boundary}")
+
+
+def insert_bulk_pgs_nipgs_sample_data(sample_data: list) -> dict:
+    """Create several new PGS/NIPGS sample rows in IT's table at once (batch registration via API)."""
+    return _request("POST", "/genetics/insert_bulk_pgs_nipgs_sample_data", json_body={"sample_data": sample_data})
+
+
+def upload_genetics_file(file_bytes: bytes, filename: str, record_id, filetype: str,
+                         content_type: str = "application/octet-stream") -> dict:
+    """Upload a file (embryo chart image, TRF scan, etc.) to IT's genetics file store (S3-backed),
+    attached to a PGS/NIPGS sample row. record_id is that row's id; filetype is IT's category label
+    for it (e.g. "Embryo", "TRF"). Multipart POST: upload_data (JSON text) + imagefile (the file).
+    For an approved result spreadsheet, use upload_genetics_result_file instead - IT built a separate,
+    dedicated endpoint for that one."""
+    body, boundary = _multipart_encode({"upload_data": json.dumps({"id": record_id, "filetype": filetype})},
+                                       "imagefile", filename, file_bytes, content_type)
+    return _request("POST", "/genetics/upload_genetics_file", data=body,
+                    content_type=f"multipart/form-data; boundary={boundary}")
+
+
+def upload_genetics_result_file(file_bytes: bytes, filename: str, record_id,
+                                content_type: str = "application/octet-stream") -> dict:
+    """Upload an approved result file's own original spreadsheet to IT's genetics file store, attached
+    to a PGS/NIPGS sample row (record_id, passed as a query param - this endpoint takes no upload_data
+    JSON, just the raw file under field 'file')."""
+    body, boundary = _multipart_encode({}, "file", filename, file_bytes, content_type)
+    return _request("POST", "/genetics/upload_genetics_result_file", data=body,
+                    content_type=f"multipart/form-data; boundary={boundary}",
+                    params={"id": record_id})
+
+
+# ===========================================================================
+# TRF sample data: IT's dedicated table for the Digital TRF workflow (separate from the
+# PGS/NIPGS sample table above - a TRF exists, and can be approved, before any PGS row does).
+# ===========================================================================
+
+def get_trf_sample_data_list() -> dict:
+    """Full list of TRF sample rows from IT's dedicated TRF table."""
+    return _request("GET", "/genetics/get_trf_sample_data_list")
+
+
+def insert_trf_sample_data_single(sample_data: dict) -> dict:
+    """Create one new TRF record in IT's TRF table (e.g. when a Digital TRF is submitted)."""
+    return _request("POST", "/genetics/insert_trf_sample_data_single", json_body={"sample_data": sample_data})
+
+
+def update_trf_sample_data(trf_data: dict, file_bytes: bytes | None = None, filename: str = "",
+                           content_type: str = "application/octet-stream") -> dict:
+    """Update a TRF record in IT's TRF table - trf_data must include 'id' (IT's row id) plus whichever
+    fields changed (e.g. is_approved / approved_time / last_updated_by / last_updated_at). Pass
+    file_bytes to also attach/replace the record's file (e.g. the signed/approved PDF) in the same call."""
+    fields = {"upload_data": json.dumps(trf_data)}
+    body, boundary = _multipart_encode(fields, "imagefile", filename or "file",
+                                       file_bytes or b"", content_type)
+    return _request("POST", "/genetics/update_trf_sample_data", data=body,
+                    content_type=f"multipart/form-data; boundary={boundary}")
 
 
 def get_nipgs_sample_data_without_wga(username: str, email: str, client_name: str = "") -> dict:
@@ -439,13 +580,13 @@ def wga_sample_payload(b: dict, s: dict) -> dict:
         "checked_by": _s(kit.get("checkedBy")),
         "lot_no": _s(kit.get("lot")),
         "manufacturer": _s(kit.get("manufacturer")),
-        "expiry_date": _s(kit.get("expiry")),
+        "expiry_date": _iso_date(kit.get("expiry")),
         "quantity_used": _s(kit.get("qty")),
         "kit": _s(kit.get("name")),
         "remarks": _s(s.get("remarks")),
         "patient_name": _s(s.get("patient")),
-        "biopsy_date": _s(s.get("biopsy")),
-        "received_date": _s(s.get("received")),
+        "biopsy_date": _iso_date(s.get("biopsy")),
+        "received_date": _iso_date(s.get("received")),
         "embryo_tag": _s(s.get("embryo")),
         "dna_concentration": _s(s.get("dnaConc")),
         "sample_type": _s(s.get("sampleType")),
@@ -465,21 +606,21 @@ def seq_sample_payload(b: dict, s: dict) -> dict:
     meta, kit = b.get("meta", {}), b.get("kit", {})
     return {
         "run_id": _s(meta.get("batchNo")),
-        "run_date": _s(meta.get("date")),
+        "run_date": _iso_date(meta.get("date")),
         "instrument_id": _maybe_int(meta.get("instrumentId")),
         "sequence_platform": _s(meta.get("instrument")),
-        "sequence_date": _s(meta.get("date")),
+        "sequence_date": _iso_date(meta.get("date")),
         "prepared_by": _s(kit.get("preparedBy")),
         "checked_by": _s(kit.get("checkedBy")),
         "lot_no": _s(kit.get("lot")),
         "manufacturer": _s(kit.get("manufacturer")),
-        "expiry_date": _s(kit.get("expiry")),
+        "expiry_date": _iso_date(kit.get("expiry")),
         "operator": _s(meta.get("operator")),
         "quantity_used": _s(kit.get("qty")),
         "kit": _s(kit.get("name")),
         "remarks": _s(s.get("remarks")),
         "patient_name": _s(s.get("patient")),
-        "received_date": _s(s.get("received")),
+        "received_date": _iso_date(s.get("received")),
         "embryo_tag": _s(s.get("embryo")),
         "dna_concentration": _s(s.get("dnaConc")),
         "volume": _s(s.get("volume")),
@@ -506,7 +647,7 @@ def user_payload(*, username: str, email: str = "", password: str = "", client_n
       email to identify the user too. (The Postman example left it out; we include it deliberately.)
     - password is plaintext (IT's API expects it, like the Postman example); only sent when we have it
       (on create, or a reset)."""
-    now = __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = _ist_now_str()
     # Match IT's Postman example, which carries ALL of these on BOTH insert and update (the only
     # difference there is that update also has "id"). created_by/created_at are always sent - IT's
     # insert requires them (omitting them gave HTTP 500 "Failed to insert data").
