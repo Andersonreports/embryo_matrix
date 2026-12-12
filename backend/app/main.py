@@ -45,7 +45,8 @@ from .migrations import run as _run_migrations
 _LOG_DIR = Path(__file__).parent.parent / "logs"
 _LOG_DIR.mkdir(exist_ok=True)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-                     handlers=[logging.StreamHandler(), logging.FileHandler(_LOG_DIR / "app.log")])
+                     handlers=[logging.StreamHandler(), logging.FileHandler(_LOG_DIR / "app.log")], force=True)
+logging.getLogger(__name__).info("=== app worker starting (pid %s) ===", __import__("os").getpid())
 _run_migrations()
 # Logins live in two separate databases (clients -> PostgreSQL, team -> MySQL); create their tables.
 userstore.init()
@@ -1124,6 +1125,28 @@ def _it_blankable_value(it_field: str, value):
         return value
     return None if it_field in _NUMERIC_IT_FIELDS else ""
 
+def _case_embryo_results(sample_id: str, tag: str) -> dict:
+    """The imported-cases store's own _embryoResults for one embryo (sample id + tag) - always
+    complete and correctly derived for every test type's own header naming (e.g. EmbryoSure's
+    Kinship_QC/CNV_QC/Heteroploid_result columns, which the plain _HEADER_TO_RESULT_FIELD aliases
+    below don't recognise). Used to fill gaps in a result file's own "fields" snapshot - see
+    _sync_result_to_it. Best-effort: {} if the case or that embryo's result isn't found."""
+    if not sample_id or not tag:
+        return {}
+    db = SessionLocal()
+    try:
+        row = db.get(KVStore, "embryomatrix-imported-cases")
+        cases = row.value if row and isinstance(row.value, list) else []
+    finally:
+        db.close()
+    sid = _clean_id(sample_id)
+    for c in cases:
+        if _clean_id(c.get("sample id")) == sid:
+            er = (c.get("_embryoResults") or {}).get(tag)
+            if er:
+                return er
+    return {}
+
 def _sync_result_to_it(f: dict, keys: set, username: str) -> None:
     """Best-effort: push an approved result's QC/conclusion/karyotype/... fields to IT's
     update_bulk_data in one call. Each entry carries the row's own "id" (from the already-cached
@@ -1142,7 +1165,13 @@ def _sync_result_to_it(f: dict, keys: set, username: str) -> None:
     now = _ist_now_str()
     entries = []
     for key in keys:
-        patch = fields_map.get(key) or {}
+        stored = fields_map.get(key) or {}
+        pat, tag, sid = ((key or "").split("|") + ["", "", ""])[:3]
+        # stored (the snapshot taken at upload time, possibly made under an older, shorter field
+        # list, or since hand-corrected via edit_result_cell) wins on any overlap; the case store's
+        # own _embryoResults - recomputed fresh every time, so it reflects the current field list
+        # and every test type's own headers - only fills in whatever stored is missing entirely.
+        patch = {**_case_embryo_results(sid, tag), **stored}
         if not patch:
             logging.getLogger(__name__).warning(
                 "IT result sync skipped for file=%s key=%s: no fields recorded for this key", f.get("id"), key)
