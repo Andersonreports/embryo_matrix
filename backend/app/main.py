@@ -1114,8 +1114,10 @@ def _it_blankable_value(it_field: str, value):
 
 def _sync_result_to_it(f: dict, keys: set, username: str) -> None:
     """Best-effort: push an approved result's QC/conclusion/karyotype/... fields to IT's
-    update_bulk_data in one call, each entry matched by patient_name + embryo_name (IT's own
-    update_nipgs_sample_data doesn't carry result fields at all - it's follow-up/outcome only).
+    update_bulk_data in one call. Each entry carries the row's own "id" (from the already-cached
+    full PGS table - confirmed with IT 2026-12-12: there's no separate lookup-by-params endpoint,
+    the full/unfiltered table read already returns every column including id, so that's the one
+    source of truth for it) alongside patient_name/embryo_name for IT's own logging/display.
     Silently skips whatever it can't resolve; never raises."""
     if not integration_client.configured():
         return
@@ -1141,13 +1143,14 @@ def _sync_result_to_it(f: dict, keys: set, username: str) -> None:
                 "(raw fields=%s)", f.get("id"), key, json.dumps(patch))
             continue
         row = _it_row_for_key(rows, key)
-        if not row or not row.get("patient name") or not row.get("embryo name"):
+        if not row or not row.get("_it_id") or not row.get("patient name") or not row.get("embryo name"):
             cands = [r for r in rows if _clean_id(r.get("patient name")) == ((key or "").split("|") + [""])[0]]
             logging.getLogger(__name__).warning(
                 "IT result sync skipped for file=%s key=%s: could not resolve to exactly one IT PGS row "
                 "(%d candidate(s) by patient name)", f.get("id"), key, len(cands))
             continue
         payload.update({
+            "id": row["_it_id"],
             "patient_name": row["patient name"],
             "embryo_name": row["embryo name"],
             "last_updated_by": username,
