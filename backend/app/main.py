@@ -535,11 +535,21 @@ def _iso_to_dmy_dash(dt: str) -> str:
     return ""
 
 def _iso_dt_to_dmy_dash(dt: str) -> str:
-    """'2027-12-20 18:30:00' -> '20-12-2027 18:30:00' (registry date format, time kept as-is -
-    IT stores it IST already, see _ist_now_str/CELL_EDIT_TO_IT)."""
-    s = str(dt or "")
-    d = _iso_to_dmy_dash(s)
-    return f"{d} {s[11:]}".strip() if d else ""
+    """IT's created_at/last_updated_at, always shown in IST, as '20-12-2027 18:30:00'. Our own
+    writes are already a naive IST string (see _ist_now_str) - left as-is. IT's own legacy rows
+    come back UTC-marked ('...Z', confirmed live 2026-12-12: e.g. "2026-11-27T06:20:37.000Z" was
+    displaying as-is, unconverted, Z and all) - those get shifted +5:30 before display."""
+    s = str(dt or "").strip()
+    if not s:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(s)
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(IST).replace(tzinfo=None)
+    except ValueError:
+        return ""
+    d = _iso_to_dmy_dash(parsed.strftime("%Y-%m-%d"))
+    return f"{d} {parsed.strftime('%H:%M:%S')}" if d else ""
 
 def _batchno_date(bn: str) -> str:
     """Extract processing date from batch numbers like PGS-025-16102026 → '16.10.2026'.
@@ -736,7 +746,9 @@ def _build_pgs_rows(rows: list) -> list:
             "bincv":                 str(r.get("bincv") or ""),
             "cnvmergecv":            str(r.get("cnvmergecv") or ""),
             "cnvpq":                 str(r.get("cnvpq") or ""),
+            "created by":            r.get("created_by") or "",
             "created at":            _iso_dt_to_dmy_dash(r.get("created_at") or ""),
+            "last updated by":       r.get("last_updated_by") or "",
             "last updated at":       _iso_dt_to_dmy_dash(r.get("last_updated_at") or ""),
         })
     return out
