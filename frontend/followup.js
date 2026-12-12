@@ -12,7 +12,6 @@ const CLINICAL=['Clinical pregnancy','Miscarriage','Live birth'];
 const ACTIVE=['Transferred','Implantation successful','Clinical pregnancy'];
 const TERMINAL=['Implantation unsuccessful','Miscarriage','Live birth','Outcome unknown'];
 const PERIODS=['Within 1 month','1–3 months','3–6 months','6–12 months','Not known'];
-const TASK_DEFS=[['due','Follow-up due'],['overdue','Overdue'],['awaiting','Awaiting clinic update'],['completed','Completed'],['na','Not applicable']];
 const STATUS_LABEL={due:'Follow-up due',overdue:'Overdue',awaiting:'Awaiting clinic update',completed:'Completed',na:'Not applicable',scheduled:'Scheduled'};
 const MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -20,18 +19,22 @@ const norm=s=>String(s||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
 const pad=n=>String(n).padStart(2,'0');
 const ymd=d=>`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
 const today=()=>ymd(new Date());
-const addDays=(iso,n)=>{const d=new Date(iso+'T00:00:00');d.setDate(d.getDate()+n);return ymd(d)};
 const fmtDate=iso=>{const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(iso||'');return m?`${m[3]}-${m[2]}-${m[1]}`:'—'};
 const monthLabel=k=>{const m=/^(\d{4})-(\d{2})$/.exec(k||'');return m?`${MONTHS[+m[2]-1]} ${m[1]}`:(k||'—')};
 // Follow-ups keep the clinic name as it was typed when they were saved; show the master-list client so spellings of one client count together.
 const canonClinic=n=>{try{return(typeof resolveClient==='function'&&n&&resolveClient(n,'','')?.brand)||n}catch{return n}};
+// Branches are typed free-text too ("Vellore" / "A4 Vellore" / "VELLORE BRANCH" ...); resolve them
+// through the same master-list directory, within the clinic's own brand, so spellings of one
+// branch collapse to the directory's one short name (e.g. "Vellore"). Falls back to the raw text
+// when the directory has nothing closer (new/unlisted branch) so nothing just disappears.
+const canonBranch=(clinic,region)=>{try{if(!region||typeof resolveClient!=='function')return region;const res=resolveClient(clinic,'',region);return res?.branch?.branch||region}catch{return region}};
 let FU={items:[],loaded:false};
 let taskFilter='all',taskQuery='',subTab='tasks';
 const flt={month:'',clinic:'',region:'',embryologist:'',test:'',age:'',result:''};
 
 async function loadFollowups(force){
  if(FU.loaded&&!force)return FU;
- try{const r=await fetch('/api/followups');if(!r.ok)throw 0;const j=await r.json();FU={items:(j.items||[]).map(f=>({...f,embryologist:typeof canonEmbryologist==='function'?canonEmbryologist(f.embryologist):f.embryologist,clinic:canonClinic(f.clinic)})),loaded:true}}catch(e){toast('Could not load follow-up data')}
+ try{const r=await fetch('/api/followups');if(!r.ok)throw 0;const j=await r.json();FU={items:(j.items||[]).map(f=>{const clinic=canonClinic(f.clinic);return{...f,embryologist:typeof canonEmbryologist==='function'?canonEmbryologist(f.embryologist):f.embryologist,clinic,region:canonBranch(clinic,f.region)}}),loaded:true}}catch(e){toast('Could not load follow-up data')}
  return FU}
 const outcomeMap=f=>{const m={};(f.outcomes||[]).forEach(o=>{m[norm(o.embryo)]=o});return m};
 function taskStatus(f){
@@ -55,8 +58,12 @@ const fmtWhen=iso=>{if(!iso)return'';const d=new Date(iso);return isNaN(d)?'':d.
 const histHtml=list=>list&&list.length?`<ol class="hist">${[...list].reverse().map(histItem).join('')}</ol>`:'<p class="fu-note" style="margin:0">No changes recorded yet.</p>';
 const TERA_RESULTS=['Pre-receptive','Receptive','Post-receptive'];
 const FURTHER=[['tera','TERA'],['nips','NIPS']];
+// There's no column yet to store TERA/NIPS results, so every TERA/NIPS control and column stays
+// hidden until there is one - flip this back to true (say "restore") once that's ready.
+const FURTHER_TESTING_ENABLED=false;
 const WHERE=[['','— Not recorded —'],['Not done','Not done'],['Anderson','Done at Anderson'],['Other lab','Done at other labs']];
 function testsHtml(t){
+ if(!FURTHER_TESTING_ENABLED)return '';
  return `<div class="oe-tests"><small class="oe-tests-title">Further testing after PGT-A</small><div class="oe-tests-grid">${FURTHER.map(([k,label])=>{const v=t[k]||{},done=v.where==='Anderson'||v.where==='Other lab';
   return `<div class="oe-test" data-t="${k}"><h5>${label}</h5>
    <label class="fu-f"><span>Status</span><select class="ot-where">${WHERE.map(([val,l])=>`<option value="${esc(val)}"${(v.where||'')===val?' selected':''}>${l}</option>`).join('')}</select></label>
@@ -89,15 +96,13 @@ const sumCards=(out)=>{const n=out.length,c=l=>out.filter(x=>l.includes(x.status
 
 // ---------------- Patient outcome dialog (opened from the task queue and from the patient page) ----------------
 // "Add sample": a new sample that isn't in the source sheets yet; the server appends it to the New Samples tab of the PGS & NIPGS updates sheet.
-function openAddSample(){
- const d=document.createElement('dialog');d.className='vu-dialog fu-dialog fu-addsample-dlg';document.body.append(d);d.addEventListener('close',()=>d.remove());
- const opts={test:(typeof TEST_CANONICAL!=='undefined'?TEST_CANONICAL.map(x=>x[0]):[]),
-  client:(()=>{try{const n=new Set();clientDirectory().forEach(({brand,branches})=>branches.forEach(b=>n.add(b.branch?`${brand} – ${b.branch}`:brand)));return[...n].sort()}catch{return[]}})(),
-  emb:[...new Set([...(typeof cases!=='undefined'?cases.map(c=>c.embryologist):[]),...FU.items.map(f=>f.embryologist)].filter(n=>n&&n!=='Not assigned'))].sort()};
- const F=[['sampleId','Anderson ID','req'],['patient','Patient name','req'],['test','Test name','test'],['embryos','Number of embryos','selectreq'],['embryo','Embryo tags','embs'],['receivedDate','Date sample received','datereq'],['biopsyDate','Date of biopsy','datereq'],['center','Center name','client'],['embryologist','Embryologist name','emb'],['controlTag','Control tag'],['emptyTubes','Empty tubes','num'],['trfReceived','TRF received','trf'],['remarks','Remarks']];
- d.innerHTML=`<div class="vu-dhead"><h3>Add sample</h3><button type="button" class="secondary compact" data-close>Close</button></div><div class="vu-dbody"><p class="fu-note" style="margin-top:0">Adds a new sample to the <b>New Samples</b> sheet. Fields marked <b>*</b> are required — one row is saved per embryo tag.</p><div class="fu-grid">${F.map(([k,l,t])=>t==='trf'?`<label class="fu-f"><span>${l}</span><select name="trfYN"><option value="">Select…</option><option>Yes</option><option>No</option></select></label><label class="fu-f" id="asTrfDateWrap" hidden><span>Date TRF received</span><input name="trfReceived" type="date" autocomplete="off"></label>`:t==='embs'?`<div class="as-embs as-embs-full" id="asEmbs"><span class="as-hint">Embryo tags appear here once you choose the number of embryos.</span></div>`:`<label class="fu-f${t==='datereq'?'':t==='selectreq'?' as-fw':''}"><span>${l}${['req','test','selectreq','datereq'].includes(t)?'<span class="req-star">*</span>':''}</span>${t==='selectreq'?`<select name="${k}" required><option value="">Select…</option>${Array.from({length:20},(_,i)=>`<option>${i+1}</option>`).join('')}</select>`:t==='select'?`<select name="${k}"><option value="">Select…</option>${Array.from({length:20},(_,i)=>`<option>${i+1}</option>`).join('')}</select>`:opts[t]?`<div class="as-combo"><input name="${k}" type="text" class="as-cin" autocomplete="off" placeholder="Search or select…" data-opt="${t}"><i class="as-caret">▾</i><div class="as-list hidden"></div></div>`:`<input name="${k}" type="${t==='datereq'||t==='date'?'date':t==='num'?'number':'text'}"${t==='num'?' min="0" step="1" inputmode="numeric"':''} autocomplete="off"${t==='req'||t==='datereq'?' required':''}>`}</label>`).join('')}</div><div class="as-trf"><span class="as-trf-l">TRF (PDF or photo of the form)</span><div class="as-trf-row"><button type="button" class="secondary compact" id="asTrfPick">Upload PDF / image</button><button type="button" class="secondary compact" id="asTrfCam">Take photo</button><span class="as-hint" id="asTrfName">No file chosen</span><button type="button" class="secondary compact" id="asTrfClear" hidden>Remove</button></div><img id="asTrfPrev" class="as-trf-prev" alt="" hidden><input type="file" id="asTrfFile" accept="application/pdf,image/*" hidden><input type="file" id="asTrfCamIn" accept="image/*" capture="environment" hidden></div><div class="fu-actions"><button type="button" class="primary" id="asGo">Add sample</button></div><p class="fu-note" id="asErr" role="alert" style="color:#b3261e;font-weight:600;margin:12px 0 0"></p></div>`;
- d.addEventListener('click',e=>{if(e.target===d||e.target.closest('[data-close]'))d.close()});
- d.querySelectorAll('.as-cin').forEach(inp=>{const list=inp.parentNode.querySelector('.as-list'),all=opts[inp.dataset.opt],norm=v=>String(v).toLowerCase().replace(/[^a-z0-9]/g,'');
+const AS_F=[['sampleId','Anderson ID','req'],['patient','Patient name','req'],['test','Test name','test'],['embryos','Number of embryos','selectreq'],['embryo','Embryo tags','embs'],['receivedDate','Date sample received','datereq'],['receivedBy','Received by','req'],['biopsyDate','Date of biopsy','datereq'],['center','Center name','client'],['embryologist','Embryologist name','emb'],['controlTag','Control tag'],['emptyTubes','Empty tubes','num'],['trfReceived','TRF received','trf'],['remarks','Remarks']];
+function asOpts(){return{test:(typeof TEST_CANONICAL!=='undefined'?TEST_CANONICAL.map(x=>x[0]):[]),
+ client:(()=>{try{const n=new Set();clientDirectory().forEach(({brand,branches})=>branches.forEach(b=>n.add(b.branch?`${brand} – ${b.branch}`:brand)));return[...n].sort()}catch{return[]}})(),
+ emb:[...new Set([...(typeof cases!=='undefined'?cases.map(c=>c.embryologist):[]),...FU.items.map(f=>f.embryologist)].filter(n=>n&&n!=='Not assigned'))].sort()}}
+function asFieldsHtml(opts){return AS_F.map(([k,l,t])=>t==='trf'?`<label class="fu-f"><span>${l}<span class="req-star">*</span></span><select name="trfYN" required><option value="">Select…</option><option>Yes</option><option>No</option></select></label><label class="fu-f as-trfdatewrap"><span>Date TRF received</span><input name="trfReceived" type="date" autocomplete="off"></label>`:t==='embs'?`<div class="as-embs as-embs-full"><span class="as-hint">Embryo tags appear here once you choose the number of embryos.</span></div>`:`<label class="fu-f${t==='datereq'?'':t==='selectreq'?' as-fw':''}"><span>${l}${['req','test','selectreq','datereq'].includes(t)?'<span class="req-star">*</span>':''}</span>${t==='selectreq'?`<select name="${k}" required><option value="">Select…</option>${Array.from({length:20},(_,i)=>`<option>${i+1}</option>`).join('')}</select>`:t==='select'?`<select name="${k}"><option value="">Select…</option>${Array.from({length:20},(_,i)=>`<option>${i+1}</option>`).join('')}</select>`:opts[t]?`<div class="as-combo"><input name="${k}" type="text" class="as-cin" autocomplete="off" placeholder="Search or select…" data-opt="${t}"><i class="as-caret">▾</i><div class="as-list hidden"></div></div>`:`<input name="${k}" type="${t==='datereq'||t==='date'?'date':t==='num'?'number':'text'}"${t==='num'?' min="0" step="1" inputmode="numeric"':''} autocomplete="off"${t==='req'||t==='datereq'?' required':''}>`}</label>`).join('')}
+function wireAsFields(root){
+ root.querySelectorAll('.as-cin').forEach(inp=>{if(inp._wired)return;inp._wired=true;const list=inp.parentNode.querySelector('.as-list'),all=asOpts()[inp.dataset.opt]||[],norm=v=>String(v).toLowerCase().replace(/[^a-z0-9]/g,'');
   const show=()=>{const q=norm(inp.value),hits=all.filter(n=>!q||norm(n).includes(q)),typed=inp.value.trim(),exact=all.some(n=>norm(n)===q);
    const other=typed&&!exact?`<div class="as-opt as-other-opt" data-v="${esc(typed)}">Other: use “${esc(typed)}”</div>`:`<div class="as-opt as-other-opt" data-v="">Other (type it)…</div>`;
    list.innerHTML=other+hits.map(n=>`<div class="as-opt" data-v="${esc(n)}">${esc(n)}</div>`).join('');list.classList.remove('hidden');const r=inp.getBoundingClientRect(),below=innerHeight-r.bottom-16,up=below<200&&r.top>below;list.style.cssText=`position:fixed;left:${r.left}px;width:${r.width}px;${up?`bottom:${innerHeight-r.top+4}px;top:auto;max-height:${Math.min(300,r.top-16)}px`:`top:${r.bottom+4}px;bottom:auto;max-height:${Math.min(300,below)}px`}`};
@@ -105,20 +110,98 @@ function openAddSample(){
   list.addEventListener('mousedown',e=>{const o=e.target.closest('.as-opt');if(!o)return;e.preventDefault();if(o.dataset.v)inp.value=o.dataset.v;else{inp.value='';inp.focus()}list.classList.add('hidden')});
   inp.addEventListener('blur',()=>list.classList.add('hidden'));
   inp.addEventListener('keydown',e=>{if(e.key==='Escape'){list.classList.add('hidden')}else if(e.key==='Enter'){e.preventDefault();const f=list.querySelector('.as-opt');if(!list.classList.contains('hidden')&&f&&f.dataset.v&&inp.value.trim()&&!all.some(n=>norm(n)===norm(inp.value)))inp.value=f.dataset.v;list.classList.add('hidden')}})});
- d.querySelector('[name="embryos"]').onchange=e=>{const n=+e.target.value||0,box=d.querySelector('#asEmbs'),old=[...box.querySelectorAll('input')].map(i=>i.value);box.innerHTML=n?Array.from({length:n},(_,i)=>`<label class="fu-f"><span>Embryo ${i+1} tag <span class="req-star">*</span></span><input class="as-emb" type="text" autocomplete="off" required placeholder="e.g. AABC-${i+1}" value="${esc(old[i]||'')}"></label>`).join(''):'<span class="as-hint">Embryo tags appear here once you choose the number of embryos.</span>'};
- const trfYN=d.querySelector('[name="trfYN"]');trfYN.onchange=()=>{const y=trfYN.value==='Yes';d.querySelector('#asTrfDateWrap').hidden=!y;if(!y)d.querySelector('[name="trfReceived"]').value=''};
+ const emb=root.querySelector('[name="embryos"]');if(emb&&!emb._wired){emb._wired=true;emb.onchange=e=>{const n=+e.target.value||0,box=root.querySelector('.as-embs'),old=[...box.querySelectorAll('input')].map(i=>i.value);box.innerHTML=n?Array.from({length:n},(_,i)=>`<label class="fu-f"><span>Embryo ${i+1} tag <span class="req-star">*</span></span><input class="as-emb" type="text" autocomplete="off" required placeholder="e.g. AABC-${i+1}" value="${esc(old[i]||'')}"></label>`).join(''):'<span class="as-hint">Embryo tags appear here once you choose the number of embryos.</span>'}}
+ const trfYN=root.querySelector('[name="trfYN"]');if(trfYN&&!trfYN._wired){trfYN._wired=true;trfYN.onchange=()=>{if(trfYN.value!=='Yes'){const tr=root.querySelector('[name="trfReceived"]');if(tr)tr.value=''}}}}
+function readAsFields(root){const body={};AS_F.forEach(([k,,t])=>{if(t!=='embs'){const v=root.querySelector(`[name="${k}"]`).value.trim();body[k]=k==='trfReceived'&&root.querySelector('[name="trfYN"]').value!=='Yes'?'':v}});const names=[...root.querySelectorAll('.as-emb')].map(i=>i.value.trim());return{body,names}}
+function validateAsFields(root){const{body,names}=readAsFields(root);
+ if(!body.sampleId||!body.patient||!body.test)return'Anderson ID, patient name and test name are required';
+ if(!body.embryos)return'Number of embryos is required';
+ if(!body.receivedDate)return'Date sample received is required';
+ if(!body.biopsyDate)return'Date of biopsy is required';
+ if(!root.querySelector('[name="trfYN"]').value)return'TRF received is required';
+ if(!names.length||names.some(n=>!n))return'All embryo tags must be filled in';
+ return''}
+function openAddSample(){
+ const d=document.createElement('dialog');d.className='vu-dialog fu-dialog fu-addsample-dlg';document.body.append(d);d.addEventListener('close',()=>d.remove());
+ const opts=asOpts();
+ d.innerHTML=`<div class="vu-dhead"><h3>Add sample</h3><div><button type="button" class="secondary compact as-bulkadd-btn" id="asGoBulk">⇅ Bulk add…</button> <button type="button" class="secondary compact" data-close>Close</button></div></div><div class="vu-dbody"><p class="fu-note" style="margin-top:0">Adds a new sample to the <b>New Samples</b> sheet. Fields marked <b>*</b> are required — one row is saved per embryo tag.</p><div class="fu-grid">${asFieldsHtml(opts)}</div><div class="as-trf"><span class="as-trf-l">TRF (PDF or photo of the form)</span><div class="as-trf-row"><button type="button" class="secondary compact" id="asTrfPick">Upload PDF / image</button><button type="button" class="secondary compact" id="asTrfCam">Take photo</button><span class="as-hint" id="asTrfName">No file chosen</span><button type="button" class="secondary compact" id="asTrfClear" hidden>Remove</button></div><img id="asTrfPrev" class="as-trf-prev" alt="" hidden><input type="file" id="asTrfFile" accept="application/pdf,image/*" hidden><input type="file" id="asTrfCamIn" accept="image/*" capture="environment" hidden></div><div class="fu-actions"><button type="button" class="primary" id="asGo">Add sample</button></div><p class="fu-note" id="asErr" role="alert" style="color:#b3261e;font-weight:600;margin:12px 0 0"></p></div>`;
+ d.addEventListener('click',e=>{if(e.target===d||e.target.closest('[data-close]'))d.close()});
+ wireAsFields(d);
+ d.querySelector('#asGoBulk').onclick=()=>{d.close();openBulkAddSample()};
  let trfFile=null;const trfSet=f=>{const prev=d.querySelector('#asTrfPrev');if(prev.src.startsWith('blob:'))URL.revokeObjectURL(prev.src);if(f&&f.size>15*1024*1024){toast('That file is over 15 MB');return}trfFile=f||null;if(f){const tr=d.querySelector('[name="trfReceived"]'),yn=d.querySelector('[name="trfYN"]');if(yn&&yn.value!=='Yes'){yn.value='Yes';yn.onchange()}if(tr&&!tr.value)tr.value=new Date().toLocaleDateString('en-CA')}d.querySelector('#asTrfName').textContent=f?f.name:'No file chosen';d.querySelector('#asTrfClear').hidden=!f;const isImg=f&&f.type.startsWith('image/');prev.hidden=!isImg;if(isImg)prev.src=URL.createObjectURL(f);else prev.removeAttribute('src')};
  d.querySelector('#asTrfPick').onclick=()=>d.querySelector('#asTrfFile').click();d.querySelector('#asTrfCam').onclick=()=>d.querySelector('#asTrfCamIn').click();d.querySelector('#asTrfClear').onclick=()=>{d.querySelector('#asTrfFile').value='';d.querySelector('#asTrfCamIn').value='';trfSet(null)};
  ['#asTrfFile','#asTrfCamIn'].forEach(q=>d.querySelector(q).onchange=e=>{if(e.target.files[0])trfSet(e.target.files[0])});
- d.querySelector('#asGo').onclick=async ev=>{const b=ev.currentTarget,body={},err=d.querySelector('#asErr'),fail=m=>{err.textContent=m;err.scrollIntoView({block:'nearest'});toast(m)};err.textContent='';F.forEach(([k,,t])=>{if(t!=='embs'){const v=d.querySelector(`[name="${k}"]`).value.trim();body[k]=k==='trfReceived'&&d.querySelector('[name="trfYN"]').value!=='Yes'?'':v==='__other'?(d.querySelector(`.as-other[data-for="${k}"]`)?.value.trim()||''):v}});const names=[...d.querySelectorAll('.as-emb')].map(i=>i.value.trim());
-  if(!body.sampleId||!body.patient||!body.test){fail('Anderson ID, patient name and test name are required');return}
-  if(!body.embryos){fail('Number of embryos is required');return}
-  if(!body.receivedDate){fail('Date sample received is required');return}
-  if(!body.biopsyDate){fail('Date of biopsy is required');return}
-  if(!names.length||names.some(n=>!n)){fail('All embryo tags must be filled in');return}
+ d.querySelector('#asGo').onclick=async ev=>{const b=ev.currentTarget,err=d.querySelector('#asErr'),fail=m=>{err.textContent=m;err.scrollIntoView({block:'nearest'});toast(m)};err.textContent='';
+  const bad=validateAsFields(d);if(bad){fail(bad);return}
+  const{body,names}=readAsFields(d);
   b.disabled=true;
   try{const r=await fetch('/api/new-samples',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,embryoNames:names})});const j=await r.json().catch(()=>({}));if(r.status===401)throw new Error('Your session has expired - refresh the page and sign in again');if(!r.ok)throw new Error(typeof j.detail==='string'?j.detail:r.status===422?'Some fields are invalid — check Anderson ID, patient name and test name':'Could not add (error '+r.status+')');let trfMsg='';if(trfFile){try{const fd=new FormData();fd.append('sampleId',body.sampleId);fd.append('patient',body.patient);fd.append('file',trfFile,trfFile.name);const ur=await fetch('/api/new-samples/trf',{method:'POST',body:fd});if(!ur.ok){const uj=await ur.json().catch(()=>({}));throw new Error(typeof uj.detail==='string'?uj.detail:'error '+ur.status)}trfMsg=' - TRF saved'}catch(ue){trfMsg=' - but the TRF could not be saved ('+ue.message+'), add it again from the TRF page'}}
    toast((j.sheet==='not-configured'?'Saved here - the Google Sheet connection is not set up yet':'Sample added - sending to the New Samples sheet')+trfMsg);d.close();if(typeof loadNoTrfDate==='function')loadNoTrfDate()}catch(err){fail(err.message||'Could not add');b.disabled=false}};
+ d.showModal()}
+function openBulkAddSample(){
+ const d=document.createElement('dialog');d.className='vu-dialog fu-dialog fu-bulkadd-dlg';document.body.append(d);d.addEventListener('close',()=>d.remove());
+ d.innerHTML=`<div class="vu-dhead"><h3>Add samples (bulk)</h3><button type="button" class="secondary compact" data-close>Close</button></div><div class="vu-dbody">
+  <p class="fu-note" style="margin-top:0">Add several samples at once from a spreadsheet — one row per patient, with every embryo tag for that patient listed together in the Embryo Tags column (comma-separated, e.g. E1, E2, E3).</p>
+  <ol class="as-bulk-steps">
+   <li><button type="button" class="secondary compact as-step-btn as-step-tmpl" id="asTmplBtn">⭳ Download template (.xlsx)</button><span class="as-hint">Column names must stay as given; row order doesn't matter.</span></li>
+   <li><button type="button" class="secondary compact as-step-btn as-step-pick" id="asPickBtn">Choose filled sheet…</button><span class="as-hint" id="asFileName">No file chosen</span><input type="file" id="asXlsxFile" accept=".xlsx" hidden></li>
+  </ol>
+  <div id="asBulkResults"></div>
+  <div class="fu-actions"><button type="button" class="primary" id="asGoXlsx" disabled>Add samples from this sheet</button></div>
+  <p class="fu-note" id="asBulkErr" role="alert" style="color:#b3261e;font-weight:600;margin:12px 0 0"></p>
+  ${typeof canEditResults==='function'&&canEditResults()?`<div class="as-notinit-wrap"><button type="button" class="secondary compact" id="asCheckIt">⚠ Check for samples stuck "already added" but missing from IT…</button><div id="asNotInIt"></div></div>`:''}
+ </div>`;
+ d.addEventListener('click',e=>{if(e.target===d||e.target.closest('[data-close]'))d.close()});
+ d.querySelector('#asTmplBtn').onclick=()=>{location.href='/api/new-samples/bulk-template'};
+ let file=null;
+ const fileInput=d.querySelector('#asXlsxFile'),goBtn=d.querySelector('#asGoXlsx');
+ d.querySelector('#asPickBtn').onclick=()=>fileInput.click();
+ fileInput.onchange=()=>{file=fileInput.files[0]||null;d.querySelector('#asFileName').textContent=file?file.name:'No file chosen';goBtn.disabled=!file;d.querySelector('#asBulkResults').innerHTML='';d.querySelector('#asBulkErr').textContent=''};
+ goBtn.onclick=async ev=>{if(!file)return;const b=ev.currentTarget,err=d.querySelector('#asBulkErr'),fail=m=>{err.textContent=m;toast(m)};err.textContent='';d.querySelector('#asBulkResults').innerHTML='';
+  b.disabled=true;b.textContent='Adding…';
+  try{const fd=new FormData();fd.append('file',file,file.name);const r=await fetch('/api/new-samples/bulk-xlsx',{method:'POST',body:fd});const j=await r.json().catch(()=>({}));if(r.status===401)throw new Error('Your session has expired - refresh the page and sign in again');if(!r.ok)throw new Error(typeof j.detail==='string'?j.detail:'Could not add (error '+r.status+')');
+   const rows=(j.results||[]).map(res=>`<div class="as-bulk-row${res.ok?' as-bulk-ok':' as-bulk-bad'}"><b>${esc(res.sampleId)}</b><span>${res.ok?`Added · ${res.added} embryo row(s) ✓`:esc(res.error||'Failed')}</span></div>`).join('');
+   d.querySelector('#asBulkResults').innerHTML=rows;
+   const failed=j.failed||0;
+   if(!failed){toast(`${j.added||0} sample(s) added — sending to the New Samples sheet`);if(typeof loadNoTrfDate==='function')loadNoTrfDate();fileInput.value='';file=null;d.querySelector('#asFileName').textContent='No file chosen'}
+   else{fail(`${j.added||0} added, ${failed} failed — see the list below`);if(typeof loadNoTrfDate==='function')loadNoTrfDate()}
+  }catch(ex){fail(ex.message||'Could not add')}
+  b.disabled=false;b.textContent='Add samples from this sheet'};
+ const checkBtn=d.querySelector('#asCheckIt');
+ if(checkBtn)checkBtn.onclick=async()=>{
+  const box=d.querySelector('#asNotInIt');
+  checkBtn.disabled=true;box.innerHTML='<p class="fu-note">Checking against IT…</p>';
+  try{
+   const r=await fetch('/api/new-samples/not-in-it');const j=await r.json().catch(()=>({}));
+   if(!r.ok)throw new Error(typeof j.detail==='string'?j.detail:'Could not check (error '+r.status+')');
+   if(!j.count){box.innerHTML='<p class="fu-note">Nothing stuck - every locally-recorded sample is in IT.</p>';checkBtn.disabled=false;return}
+   box.innerHTML=`<p class="fu-note"><b>${j.count}</b> sample(s) / <b>${j.embryoCount}</b> embryo row(s) recorded here but missing from IT:</p>
+    <div class="as-notinit-list">${j.items.map(g=>`<label class="as-notinit-row"><input type="checkbox" class="as-ni-chk" value="${esc(g.sampleId)}" checked> <b>${esc(g.sampleId)}</b> · ${esc(g.patient)} · ${esc(g.embryos.join(', '))}<span class="as-hint"> — added ${esc(g.addedAt)} by ${esc(g.addedBy)}</span></label>`).join('')}</div>
+    <div class="fu-actions"><button type="button" class="secondary compact" id="asNiRetry">Retry push to IT</button><button type="button" class="secondary compact" id="asNiClear">Clear (re-upload myself)</button></div>`;
+   const selected=()=>[...box.querySelectorAll('.as-ni-chk:checked')].map(c=>c.value);
+   box.querySelector('#asNiRetry').onclick=async ev=>{
+    const ids=selected();if(!ids.length)return;
+    const b=ev.currentTarget;b.disabled=true;b.textContent='Pushing…';
+    try{
+     const rr=await fetch('/api/new-samples/not-in-it/retry',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sampleIds:ids})});
+     const jj=await rr.json().catch(()=>({}));
+     if(!rr.ok)throw new Error(typeof jj.detail==='string'?jj.detail:'Push failed');
+     toast(jj.pushed?`Pushed ${jj.pushed} sample(s) / ${jj.rows} row(s) to IT`:jj.message||'Nothing to push');
+    }catch(ex){toast(ex.message||'Push failed')}
+    checkBtn.disabled=false;checkBtn.click()};
+   box.querySelector('#asNiClear').onclick=async ev=>{
+    const ids=selected();if(!ids.length)return;
+    if(!confirm(`Clear ${ids.length} sample(s) from the local record so they can be re-added from scratch? This never touches IT.`))return;
+    const b=ev.currentTarget;b.disabled=true;b.textContent='Clearing…';
+    try{
+     const rr=await fetch('/api/new-samples/not-in-it/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sampleIds:ids})});
+     const jj=await rr.json().catch(()=>({}));
+     if(!rr.ok)throw new Error(typeof jj.detail==='string'?jj.detail:'Clear failed');
+     toast(`Cleared ${jj.removed} row(s) - ready to re-add`);
+    }catch(ex){toast(ex.message||'Clear failed')}
+    checkBtn.disabled=false;checkBtn.click()};
+  }catch(ex){box.innerHTML=`<p class="fu-note" style="color:#b3261e">${esc(ex.message||'Could not check')}</p>`}
+  checkBtn.disabled=false};
  d.showModal()}
 function dlgEl(){let d=document.getElementById('fuDialog');if(!d){d=document.createElement('dialog');d.id='fuDialog';d.className='vu-dialog vu-dialog-wide fu-dialog';document.body.append(d);d.addEventListener('click',e=>{if(e.target===d||e.target.closest('[data-close]'))d.close()})}return d}
 function openRecordDialog(f,after,focusLabel){
@@ -170,7 +253,6 @@ async function postSave(body){
 // ---------------- Shared bits for the redesigned pages ----------------
 const IC=(n,ext='png')=>`<img class="ico" src="/static/assets/icons/${n}.${ext}" alt="">`;
 const SVG={heart:'<svg viewBox="0 0 24 24" width="30" height="30" fill="#e0457b"><path d="M12 21s-7.5-4.6-9.6-9.2C.9 8.4 2.7 5 6 5c2 0 3.4 1 4 2.2h4C14.600 6 16 5 18 5c3.300 0 5.100 3.400 3.600 6.800C19.500 16.400 12 21 12 21z"/></svg>'};
-const relDue=(due)=>{if(!due)return'';const d=Math.round((new Date(due+'T00:00:00')-new Date(today()+'T00:00:00'))/864e5);return d<0?`Overdue by ${-d} day${d===-1?'':'s'}`:d===0?'Due today':d===1?'Due tomorrow':`Due in ${d} days`};
 const TILES=[
  ['all','Total embryos','followup__total-embryos','Every embryo in your list','slate'],
  ['consent','With consent','followup__with-consent','Patient agreed to follow-up','amber'],
@@ -178,7 +260,7 @@ const TILES=[
  ['pending','Still to record','followup__still-to-record','No outcome entered yet','blue'],
  ['completed','Completed','followup__completed','Final outcome known','teal'],
  ['na','No consent','followup__no-consent','Not followed up','grey']];
-let bkQ='',bkKey='n',bkDir=-1,bkAll=false,clQ='',clAll=false,filtersOpen=false,dashHome=false,taskSort='patient',taskView='patient',viewChosen=false,taskEmb='',onlyNeeds=false,taskBranch='';
+let bkQ='',bkKey='n',bkDir=-1,bkAll=false,clQ='',clAll=false,filtersOpen=false,dashHome=false,taskSort='patient',taskView='patient',viewChosen=false,taskEmb='',onlyNeeds=false,taskBranch='',statsPeriod='month';
 
 // ---------------- Tasks (card queue) ----------------
 function tasksHtml(){
@@ -215,14 +297,18 @@ function tasksHtml(){
  return `${mine?'<div class="fb-page">':''}${hero}
  <div class="st-tiles">${tiles}</div>
  <div class="tk-bar"><div class="seg-toggle" id="fuView"><button type="button" class="${taskView==='patient'?'on':''}" data-v="patient">By patient</button><button type="button" class="${taskView==='embryo'?'on':''}" data-v="embryo">By embryo</button></div><div class="search-wrap fu-search"><span>⌕</span><input id="fuSearch" type="search" placeholder="Search patient, center or contact…" value="${esc(taskQuery)}"></div>${useBranchFilter?`<label class="tk-sort">Branch <select id="fuBranch"><option value="">All branches</option>${branches.map(b=>`<option${taskBranch===b?' selected':''}>${esc(b)}</option>`).join('')}</select></label>`:''}${!mine&&embs.length>1?`<label class="tk-sort">Embryologist <select id="fuEmb"><option value="">All</option>${embs.map(n=>`<option${taskEmb===n?' selected':''}>${esc(n)}</option>`).join('')}</select></label>`:''}</div>
- ${taskView==='embryo'?embryoTable(list,mine):`<div class="tk-list">${list.map(card).join('')||empty}</div>`}${mine?'</div>':''}`}
-function embryoTable(list,mine){
+ ${taskView==='embryo'?embryoTable(list,mine,useBranchFilter):`<div class="tk-list">${list.map(card).join('')||empty}</div>`}${mine?'</div>':''}`}
+function embryoTable(list,mine,showBranch){
  const rows=[];list.forEach(({f,s})=>{const om=outcomeMap(f);(f.embryos||[]).forEach(e=>{const o=om[norm(e.label)]||{};rows.push({f,s,e,o})})});
  const shown=rows.filter(r=>(!onlyNeeds||!r.o.status)&&(taskFilter!=='recorded'||!!r.o.status)&&(taskFilter!=='pending'||(!r.o.status&&r.s!=='na')));
  const tchip=(t,k)=>{const v=(t||{})[k];if(!v||!v.where)return'<span class="fu-os fu-os-none">—</span>';return v.where==='Not done'?'<span class="fu-os fu-os-none">Not done</span>':`<span class="fu-os">${v.where==='Anderson'?'Anderson':esc(v.lab||'Other lab')}${v.result?' · '+esc(v.result):''}</span>`};
  const shareChip=e=>e.share==='Yes'?'<span class="fu-share fu-share-yes">Shared</span>':e.share==='No'?'<span class="fu-share fu-share-no">Not shared</span>':'<span class="fu-share fu-share-unset">Not set</span>';
- if(mine)return `<div class="fu-table-wrap fu-tasks fb-table"><table class="fu-table"><thead><tr><th>Patient</th><th>Embryo</th><th>PGT-A result</th><th>Outcome</th><th>Shared with Anderson</th></tr></thead><tbody>${shown.map(({f,e,o})=>`<tr data-key="${esc(f.caseKey)}" data-emb="${esc(e.label)}"><td class="strong">${esc(f.patient)}<small>${esc(f.clinic)}</small></td><td class="strong">${esc(e.label)}</td><td>${resChip(e.result)}</td><td>${statusChip(o.status)}</td><td>${shareChip(e)}</td></tr>`).join('')||'<tr><td colspan="5" class="chart-empty">No embryos to show.</td></tr>'}</tbody></table></div>`;
- return `<div class="fu-table-wrap fu-tasks"><table class="fu-table"><thead><tr><th>Patient</th><th>Embryo</th><th>PGT-A result</th><th>Outcome</th><th>TERA</th><th>NIPS</th></tr></thead><tbody>${shown.map(({f,s,e,o})=>`<tr data-key="${esc(f.caseKey)}" data-emb="${esc(e.label)}"><td class="strong">${esc(f.patient)}<small>${esc(f.clinic)}</small></td><td class="strong">${esc(e.label)}</td><td>${resChip(e.result)}</td><td>${statusChip(o.status)}</td><td>${tchip(o.tests,'tera')}</td><td>${tchip(o.tests,'nips')}</td></tr>`).join('')||'<tr><td colspan="6" class="chart-empty">No embryos to show.</td></tr>'}</tbody></table></div>`}
+ // For a client-admin login whose patients span several branches, a Branch column tells them apart
+ // better than the clinic name, which is just this login's own center repeated on every single row.
+ // Test fills out a table that was otherwise mostly "Not recorded"/"Not set"; last-updated date/by
+ // tell the client when the outcome was last touched and who did it (empty until one is recorded).
+ if(mine)return `<div class="fu-table-wrap fu-tasks fb-table"><table class="fu-table"><thead><tr><th>Patient</th>${showBranch?'<th>Branch</th>':''}<th>Test</th><th>Embryo</th><th>PGT-A result</th><th>Outcome</th><th>Last updated</th><th>Last updated by</th><th>Shared with Anderson</th></tr></thead><tbody>${shown.map(({f,e,o})=>`<tr data-key="${esc(f.caseKey)}" data-emb="${esc(e.label)}"><td class="strong">${esc(f.patient)}</td>${showBranch?`<td>${esc(f.region)||'—'}</td>`:''}<td>${esc(f.test)||'—'}</td><td class="strong">${esc(e.label)}</td><td>${resChip(e.result)}</td><td>${statusChip(o.status)}</td><td>${o.at?fmtWhen(o.at):'—'}</td><td>${esc(o.by)||'—'}</td><td>${shareChip(e)}</td></tr>`).join('')||`<tr><td colspan="${showBranch?9:8}" class="chart-empty">No embryos to show.</td></tr>`}</tbody></table></div>`;
+ return `<div class="fu-table-wrap fu-tasks"><table class="fu-table"><thead><tr><th>Patient</th><th>Embryo</th><th>PGT-A result</th><th>Outcome</th>${FURTHER_TESTING_ENABLED?'<th>TERA</th><th>NIPS</th>':''}</tr></thead><tbody>${shown.map(({f,s,e,o})=>`<tr data-key="${esc(f.caseKey)}" data-emb="${esc(e.label)}"><td class="strong">${esc(f.patient)}<small>${esc(f.clinic)}</small></td><td class="strong">${esc(e.label)}</td><td>${resChip(e.result)}</td><td>${statusChip(o.status)}</td>${FURTHER_TESTING_ENABLED?`<td>${tchip(o.tests,'tera')}</td><td>${tchip(o.tests,'nips')}</td>`:''}</tr>`).join('')||`<tr><td colspan="${FURTHER_TESTING_ENABLED?6:4}" class="chart-empty">No embryos to show.</td></tr>`}</tbody></table></div>`}
 
 function wireTasks(root,redraw){
  const tg=root.querySelector('#fuView');if(tg)tg.onclick=e=>{const b=e.target.closest('[data-v]');if(!b)return;taskView=b.dataset.v;viewChosen=true;redraw()};
@@ -271,22 +357,57 @@ function openTestList(k,label,rows){
   d.querySelector('#ftTog').onclick=e=>{const b=e.target.closest('[data-v]');if(!b)return;f=b.dataset.v;draw()}};
  draw();if(!d.open)d.showModal()}
 
+// Click a journey stage tile ("Transferred", "Live birth", ...): every embryo contributing to that
+// count, with an Excel export of exactly that list.
+function openStageList(label,list){
+ const d=dlgEl();d.classList.add('vu-dialog-wide');
+ d.innerHTML=`<div class="vu-dhead"><div><h3>${esc(label)} · ${list.length} embryo${list.length===1?'':'s'}</h3></div><div class="vu-dhead-actions"><button type="button" class="secondary compact" id="stageExport">⬇ Export to Excel</button><button type="button" class="secondary compact" data-close>Close</button></div></div>
+ <div class="vu-dbody"><div class="fu-table-wrap emb-list-wrap"><table class="fu-table"><thead><tr><th>#</th><th>Patient</th><th>Embryo</th><th>Client</th><th>Embryologist</th><th>Month</th><th>Status</th><th>Result</th></tr></thead><tbody>${list.map((r,i)=>`<tr><td>${i+1}</td><td class="strong">${esc(r.f.patient)}</td><td class="strong">${esc(r.label)}</td><td>${esc(r.f.clinic||'—')}</td><td>${esc(r.f.embryologist||'—')}</td><td>${r.f.month?esc(monthLabel(r.f.month)):'—'}</td><td>${esc(r.status||'—')}</td><td>${esc(r.result||'—')}</td></tr>`).join('')||'<tr><td colspan="8" class="chart-empty">Nothing here.</td></tr>'}</tbody></table></div></div>`;
+ d.querySelector('#stageExport').onclick=async ev=>{
+  const btn=ev.currentTarget,stamp=new Date().toISOString().slice(0,10),slug=label.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/(^-|-$)/g,'');
+  const headers=['Patient','Embryo','Client','Embryologist','Month','Status','Result'];
+  const body=list.map(r=>[r.f.patient||'',r.label||'',r.f.clinic||'',r.f.embryologist||'',r.f.month?monthLabel(r.f.month):'',r.status||'',r.result||'']);
+  btn.disabled=true;
+  try{
+   if(typeof loadXlsxLib==='function'&&typeof XLSX==='undefined')await loadXlsxLib();
+   if(typeof XLSX!=='undefined'){const wb=XLSX.utils.book_new(),ws=XLSX.utils.aoa_to_sheet([headers,...body]);XLSX.utils.book_append_sheet(wb,ws,label.slice(0,28));XLSX.writeFile(wb,`${slug}-${stamp}.xlsx`)}
+   else downloadRegistry('excel',{headers,rows:body},slug)
+  }catch(err){downloadRegistry('excel',{headers,rows:body},slug)}
+  finally{btn.disabled=false}
+ };
+ if(!d.open)d.showModal()}
+
 // ---------------- Dashboard ----------------
 function embryoRows(){
  const out=[];
  FU.items.forEach(f=>{if(f.consent==='No'||f.state==='not_applicable')return;const om=outcomeMap(f);
-  (f.embryos||[]).forEach(e=>out.push({f,label:e.label,result:e.result||'No result',status:om[norm(e.label)]?.status||'',tests:om[norm(e.label)]?.tests||{},age:ageGroup(f.age)}))});
+  (f.embryos||[]).forEach(e=>{const result=e.result||'No result';
+   out.push({f,label:e.label,result,status:om[norm(e.label)]?.status||'',tests:om[norm(e.label)]?.tests||{},age:ageGroup(f.age),mosaic:result==='Mosaic'?mosaicLevel(karyotypeFor(f.caseKey,e.label)):''})})});
  return out}
+// Raw Karyotype (MWF) string for one follow-up embryo, looked up from the live registry by the same
+// patient-embryo label used when the follow-up snapshot was built - the snapshot only keeps the plain
+// result name ("Mosaic"), not the karyotype detail needed to grade it low/high/complex.
+function karyotypeFor(caseKey,label){
+ if(typeof cases==='undefined'||!cases.length)return'';
+ const c=cases.find(c=>c.id===caseKey);
+ if(!c)return'';
+ const r=resolvedEmbryos(c).find(r=>{const id=resultIdentity(r);return(id.patient?`${id.patient}-${id.embryo}`:id.embryo)===label});
+ return r?field(r,['karyotype mwf']):''}
+// Mosaic severity per the lab's convention: 1-2 percentages present with none 51% or over is Low
+// level; 1-2 percentages with any one 51% or over is High level; more than 2 percentages present
+// (regardless of their values) is Complex mosaic.
+function mosaicLevel(k){
+ const pcts=[...String(k||'').matchAll(/~?\s*(\d+(?:\.\d+)?)\s*%/g)].map(m=>+m[1]);
+ if(!pcts.length)return'';
+ if(pcts.length>2)return'Complex';
+ return pcts.some(p=>p>=51)?'High':'Low'}
 const pct=(n,d)=>d?`${(n/d*100).toFixed(1)}%`:'—';
 const ring=(n,d,color)=>{const p=d?n/d:0,r=34,c=2*Math.PI*r;return `<svg class="ring" viewBox="0 0 84 84" width="84" height="84"><circle cx="42" cy="42" r="${r}" fill="none" stroke="#e8efee" stroke-width="9"/>${p>0?`<circle cx="42" cy="42" r="${r}" fill="none" stroke="${color}" stroke-width="9" stroke-linecap="round" stroke-dasharray="${(c*p).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 42 42)"/>`:''}<text x="42" y="47" text-anchor="middle" font-size="15" font-weight="700" fill="#17302f">${d?Math.round(p*100)+'%':'—'}</text></svg>`};
 const OS_COLOR={'Not transferred':'#9aa6a0','Transferred':'#3b8fd0','Implantation successful':'#14b8a6','Implantation unsuccessful':'#e57373','Clinical pregnancy':'#7c5cbf','Miscarriage':'#d12f2f','Live birth':'#1f8a52','Outcome unknown':'#6b766f','':'#dfe6e4'};
 const tileGrid=(segs,total)=>`<div class="tg">${segs.map(([n,col,l])=>`<div class="tg-t${n?'':' zero'}" style="--c:${col}"><strong>${n}</strong><span>${esc(l)}</span><em>${total?Math.round(n/total*100)+'% of '+total:'—'}</em></div>`).join('')}</div>`;
-const colChart=(segs,total)=>{const peak=Math.max(1,...segs.map(x=>x[0]));
- return `<div class="cc">${segs.map(([n,col,l])=>`<div class="cc-col${n?'':' zero'}" title="${esc(l)}: ${n}"><b>${n}</b><div class="cc-track"><i style="height:${n?Math.max(n/peak*100,6):0}%;background:${col}"></i></div><span>${esc(l)}</span><em>${total?Math.round(n/total*100):0}%</em></div>`).join('')}</div>`};
 const donut=(segs,center,sub)=>{const tot=segs.reduce((s,x)=>s+x[0],0),r=52,c=2*Math.PI*r;let off=0;
  const arcs=tot?segs.filter(x=>x[0]).map(([n,col,l])=>{const len=n/tot*c,el=`<circle cx="70" cy="70" r="${r}" fill="none" stroke="${col}" stroke-width="22" stroke-dasharray="${Math.max(len-1.5,0.5).toFixed(2)} ${(c-len+1.5).toFixed(2)}" stroke-dashoffset="${(-off).toFixed(2)}" transform="rotate(-90 70 70)"><title>${esc(l)}: ${n}</title></circle>`;off+=len;return el}).join(''):'';
  return `<svg class="dn" viewBox="0 0 140 140" width="150" height="150"><circle cx="70" cy="70" r="${r}" fill="none" stroke="#eef2f1" stroke-width="22"/>${arcs}<text x="70" y="68" text-anchor="middle" font-size="26" font-weight="700" fill="#17302f" font-family="Lora,serif">${center}</text><text x="70" y="86" text-anchor="middle" font-size="10.5" fill="#76868a">${sub}</text></svg>`};
-const dnLegend=(segs,total,hideZero)=>`<div class="dn-leg">${segs.filter(x=>!hideZero||x[0]).map(([n,col,l])=>`<div class="dn-row${n?'':' zero'}"><i style="background:${col}"></i><span>${esc(l)}</span><b>${n}</b><em>${total?Math.round(n/total*100):0}%</em></div>`).join('')}</div>`;
 function dashHtml(){
  const all=embryoRows();
  const opts=k=>[...new Set(all.map(r=>k==='age'?r.age:k==='result'?r.result:k==='month'?r.f.month:r.f[k]).filter(Boolean))];
@@ -297,8 +418,9 @@ function dashHtml(){
  const patients=new Set(rows.map(r=>r.f.caseKey)).size,filtersOn=Object.values(flt).some(Boolean);
  const LBL={month:'Month',clinic:'Center',region:'Region',embryologist:'Embryologist',test:'Test',age:'Age',result:'Result'},nOn=Object.values(flt).filter(Boolean).length,chips=Object.entries(flt).filter(([,v])=>v).map(([k,v])=>`<span class="db-chip">${LBL[k]}: <b>${esc(k==='month'?monthLabel(v):v)}</b><button type="button" data-x="${k}" aria-label="Remove filter">×</button></span>`).join('');
  const rate=(label,n,d,color,sub,help)=>{const p=d?n/d*100:0;return `<article class="db-rate2" style="--c:${color}"><small>${label}</small><div class="rt-n"><strong>${d?Math.round(p)+'<sup>%</sup>':'—'}</strong></div><div class="rt-bar"><i style="width:${p}%"></i></div><p><b>${n}</b> of ${d} ${sub}</p></article>`};
- const stages=[['Embryos tracked',rows.length,IC('journey__embryos-tracked'),'#0a7180'],['Transferred',tr.length,IC('journey__transferred'),'#3b8fd0'],['Implantation positive',im.length,IC('journey__implantation'),'#14b8a6'],['Clinical pregnancy',cp.length,IC('journey__clinical-pregnancy'),'#7c5cbf'],['Live birth',lb.length,IC('journey__live-birth'),'#1f8a52']];
- const journey=stages.map(([l,n,ic,col],i)=>`<div class="jy" style="--c:${col}"><div class="jy-ic">${ic}</div><strong>${n}</strong><span>${l}</span>${i?`<em>${pct(n,stages[i-1][1])} of ${stages[i-1][0].toLowerCase()}</em>`:`<em>${patients} patient${patients===1?'':'s'}</em>`}</div>${i<stages.length-1?'<div class="jy-arrow">›</div>':''}`).join('');
+ const stages=[['Embryos tracked',rows,IC('journey__embryos-tracked'),'#0a7180'],['Transferred',tr,IC('journey__transferred'),'#3b8fd0'],['Implantation positive',im,IC('journey__implantation'),'#14b8a6'],['Clinical pregnancy',cp,IC('journey__clinical-pregnancy'),'#7c5cbf'],['Live birth',lb,IC('journey__live-birth'),'#1f8a52']];
+ window._stageRows=stages;
+ const journey=stages.map(([l,list,ic,col],i)=>`<div class="jy jy-click" data-stage="${i}" tabindex="0" role="button" aria-label="${esc(l)} · click to list these embryos" style="--c:${col}"><div class="jy-ic">${ic}</div><strong>${list.length}</strong><span>${l}</span>${i?`<em>${pct(list.length,stages[i-1][1].length)} of ${stages[i-1][0].toLowerCase()}</em>`:`<em>${patients} patient${patients===1?'':'s'}</em>`}</div>${i<stages.length-1?'<div class="jy-arrow">›</div>':''}`).join('');
  const order=[...STATUSES,''],mix=order.map(s=>[s,rows.filter(r=>r.status===s).length]);
  const cntOf=s=>rows.filter(r=>r.status===s).length,stageCard=(title,list,sub,note)=>{const segs=list.map(s=>[cntOf(s),OS_COLOR[s],s]),tot=segs.reduce((t,x)=>t+x[0],0);return `<article class="db-card"><h3>${title} <small>${sub}</small></h3>${tileGrid(segs,tot)}${note?`<p class="dn-wait">${note}</p>`:''}</article>`};
  const unknownN=cntOf('Outcome unknown'),noOutN=rows.filter(r=>!r.status).length;
@@ -343,13 +465,109 @@ function dashHtml(){
  const clientTable=`<div class="fu-table-wrap"><table class="fu-table cl"><thead><tr><th>Client</th><th>Embryos</th><th>Outcomes recorded</th><th>Transferred</th><th>Implantation</th><th>Live birth</th></tr></thead><tbody>${shownC.map(x=>`<tr data-clinic="${esc(x.k)}"><td class="strong">${esc(x.k)}</td><td>${x.n}</td><td><div class="cl-bar"><i style="width:${x.n?x.rec/x.n*100:0}%"></i></div><small>${x.rec} of ${x.n}</small></td><td>${x.tr}</td><td>${x.tr?P(x.im,x.tr)+'%':'—'}</td><td>${x.tr?P(x.lb,x.tr)+'%':'—'}</td></tr>`).join('')||'<tr><td colspan="6" class="chart-empty">No client matches.</td></tr>'}</tbody></table></div>${!cq&&cl.length>10?`<div style="text-align:center;margin-top:10px"><button type="button" class="secondary compact" id="clAllBtn">${clAll?'Show top 10':`Show all ${cl.length} clients`}</button></div>`:''}<p class="fu-note" style="margin:8px 0 0">Click a client to filter the whole dashboard to it.</p>`;
  const ftChip=(k,label)=>{const an=rows.filter(r=>r.tests?.[k]?.where==='Anderson').length,ot=rows.filter(r=>r.tests?.[k]?.where==='Other lab').length;return `<button type="button" class="ft" data-ft="${k}" title="Click to list the embryos"><b>${label}</b><span><strong>${an+ot}</strong> done</span><small>${an} at Anderson · ${ot} at other labs</small><i class="ft-go">View list ›</i></button>`};
  window._ftRows=rows;
+ // Embryologist-wise counts: which Anderson embryologists handled this center's own embryos
+ // (cross-centre embryologist logins already see only their own work, so this adds nothing for them).
+ const embGrp=new Map();rows.forEach(r=>{const k=r.f.embryologist||'—',x=embGrp.get(k)||{k,patients:new Set(),n:0,t:0,i:0,p:0,l:0};x.patients.add(r.f.caseKey);x.n++;if(TRANSFERRED.includes(r.status))x.t++;if(IMPLANTED.includes(r.status))x.i++;if(CLINICAL.includes(r.status))x.p++;if(r.status==='Live birth')x.l++;embGrp.set(k,x)});
+ const embList=[...embGrp.values()].sort((a,b)=>b.n-a.n);
+ // The mm-month bar-group (one section of 3 full-width bars per embryologist) was mostly empty,
+ // zero-width bars whenever outcomes haven't been recorded yet - a single compact horizontal bar
+ // per embryologist (same style as the team login's "Top embryologists" chart, .hb-* classes),
+ // scaled by embryo volume, with outcome counts as a plain-text subline, reads fine either way.
+ // A real vertical bar chart (renderVerticalBarChart, app.js - the same one "Region-wise samples"
+ // on the team login's Overview page uses), not another hand-rolled list - embGrp has the numbers,
+ // the chart itself is drawn into #embVbarChart by wireDash() once this HTML is actually in the DOM.
+ window._embChartEntries=embList.map(x=>[x.k,x.n]);
+ const embChart=!embList.length?'<div class="chart-empty">No embryologist recorded yet.</div>':`<p class="oc-explain">Embryos handled by each embryologist, with outcomes recorded so far.</p><div class="chart-container" id="embVbarChart"></div>`;
  return `<div class="db-h-row"><h3 class="db-h">The journey of the embryos</h3><div class="db-h-tools">${clinicQuickSel}${chips}${nOn?'<button type="button" class="db-fclear" id="fuClear">Clear all</button>':''}<button type="button" class="db-ftoggle db-addsample" id="fuAddSample"><b class="db-plus">+</b><span>Add sample</span></button><button type="button" class="db-ftoggle${filtersOpen?' on':''}" id="fuFToggle" aria-expanded="${filtersOpen}">${IC('navigation__filter','svg')}<span>Filters</span>${nOn?`<b>${nOn}</b>`:''}<i>${filtersOpen?'▴':'▾'}</i></button></div>
  <div class="db-pop"${filtersOpen?'':' hidden'}><div class="db-pop-head"><b>Filter the dashboard</b><button type="button" class="secondary compact" id="fuFClose">Done</button></div><div class="db-pop-grid">${sel('month','Month',monthLabel)}${sel('clinic','Center')}${sel('region','Region')}${sel('embryologist','Embryologist')}${sel('test','Test')}${sel('age','Age group')}${sel('result','Embryo result')}</div>${nOn?'<button type="button" class="db-fclear" id="fuClear2">Clear all filters</button>':''}</div>
 </div>
  <div class="journey">${journey}</div>
  ${gauges}
  <div class="${isEmb?'mk2 mk2-one':'db-two db-two-eq'}"><article class="db-card"><h3>Month by month <small>${isEmb?'your embryos':filtersOn&&flt.clinic?esc(flt.clinic):'all clients together'}</small></h3>${trend}</article>${isEmb?'':`<article class="db-card"><h3>Client by client <small>top 10 by transfers</small></h3>${clientTrend}</article>`}
+</div>
+ ${isEmbRole?'':`<article class="db-card"><h3>By embryologist <small>who handled these embryos</small></h3>${embChart}</article>`}
 </div>`}
+// Monthly Trends: every month's (or year's) patient, embryo, QC and result counts, plus an
+// embryologist-wise breakdown, consolidated on one screen for management review - deliberately
+// independent of follow-up/outcome tracking data (see trendRows, sourced from /api/my-embryos).
+// Its own nav page (renderMonthlyTrends, below), separate from both Embryo tracking and Outcomes.
+// Every period is shown at once (not one-at-a-time like the team login's Run summary), because a
+// manager comparing months needs them side by side. An Excel and a PDF (browser print) download of
+// exactly what's on screen - both tables - are offered too.
+let trkItems=[],trendsEmbMonth='';
+function monthKeyFromDMY(s){const m=/^(\d{2})-(\d{2})-(\d{4})$/.exec(s||'');return m?`${m[3]}-${m[2]}`:''}
+function trendRows(){
+ return trkItems.map(i=>({i,month:monthKeyFromDMY(i.received),result:i.result,
+  mosaic:i.result==='Mosaic'?mosaicLevel(i.karyotype):'',
+  embryologist:i.embryologist||'Not assigned',
+  patient:(i.caseId||i.sampleId||'').trim().toUpperCase()||('NAME:'+(i.patient||'').trim().toUpperCase())}))}
+const trendBucket=()=>({patients:new Set(),n:0,res:{Euploid:0,Aneuploid:0,MosaicLow:0,MosaicHigh:0,MosaicComplex:0,Inconclusive:0,other:0}});
+const TREND_RES=['Euploid','Aneuploid','Inconclusive'];
+function trendAdd(x,r){x.patients.add(r.patient);x.n++;
+ if(r.result==='Mosaic')x.res[r.mosaic==='High'?'MosaicHigh':r.mosaic==='Complex'?'MosaicComplex':'MosaicLow']++;
+ else if(TREND_RES.includes(r.result))x.res[r.result]++;
+ else x.res.other++}
+// QC pass/fail, without a separate raw QC field: the backend's own _embryo_result already returns
+// "Inconclusive" exactly when the sheet's QC column is FAIL (or the text says inconclusive/no DNA),
+// so Inconclusive IS the QC-fail count; every other settled result is a QC pass; "No result yet" is
+// still awaiting and counted in neither.
+const qcPass=x=>x.n-x.res.Inconclusive-x.res.other,qcFail=x=>x.res.Inconclusive;
+const trendTotal=list=>{const t={patients:0,n:0,res:{Euploid:0,Aneuploid:0,MosaicLow:0,MosaicHigh:0,MosaicComplex:0,Inconclusive:0,other:0}};list.forEach(x=>{t.patients+=x.patients.size;t.n+=x.n;for(const k in t.res)t.res[k]+=x.res[k]});return t};
+const TREND_HEAD=['Patients','Embryos','QC Pass','QC Fail','Euploid','Aneuploid','Low Mosaic','High Mosaic','Complex Mosaic','Inconclusive','No result'];
+const trendCells=x=>[x.patients.size??x.patients,x.n,qcPass(x),qcFail(x),x.res.Euploid,x.res.Aneuploid,x.res.MosaicLow,x.res.MosaicHigh,x.res.MosaicComplex,x.res.Inconclusive,x.res.other];
+// Subtle, meaning-coded colour per count column (CSS, .trend-table): green = favourable, red/amber =
+// mosaic or QC concerns, grey = still awaiting - same traffic-light language as the rest of the app.
+const TREND_CLASS=['','','num-pass','num-fail','num-euploid','num-aneuploid','num-lowmosaic','num-highmosaic','num-complexmosaic','num-inconclusive','num-noresult'];
+function embBreakdown(rows){const m=new Map();rows.forEach(r=>{const x=m.get(r.embryologist)||{k:r.embryologist,...trendBucket()};trendAdd(x,r);m.set(r.embryologist,x)});return[...m.values()].sort((a,b)=>b.n-a.n)}
+function statsHtml(){
+ const all=trendRows();
+ const keyOf=r=>/^\d{4}-\d{2}$/.test(r.month)?(statsPeriod==='year'?r.month.slice(0,4):r.month):'';
+ const m=new Map();
+ all.forEach(r=>{const k=keyOf(r);if(!k)return;const x=m.get(k)||{k,...trendBucket()};trendAdd(x,r);m.set(k,x)});
+ const list=[...m.values()].sort((a,b)=>b.k.localeCompare(a.k));
+ window._statsList=list;
+ const label=k=>statsPeriod==='year'?k:monthLabel(k);
+ const head=`<div class="bk-head"><h3>Monthly Trends <small>every ${statsPeriod}'s patient, embryo, QC and result counts — for management review</small></h3><div class="seg-toggle" id="statsPerTog">${[['month','Month-wise'],['year','Year-wise']].map(([v,l])=>`<button type="button" class="${statsPeriod===v?'on':''}" data-v="${v}">${l}</button>`).join('')}</div></div>`;
+ if(!list.length)return `<article class="db-card db-stats">${head}<div class="chart-empty">No data yet.</div></article>`;
+ const cols=[statsPeriod==='year'?'Year':'Month',...TREND_HEAD];
+ const row=(l,x,cls)=>`<tr${cls?` class="${cls}"`:''}><td class="strong">${esc(l)}</td>${trendCells(x).map((v,i)=>`<td${TREND_CLASS[i]?` class="${TREND_CLASS[i]}"`:''}>${v}</td>`).join('')}</tr>`;
+ const tot=trendTotal(list);
+ const table=`<div class="fu-table-wrap trk-wrap"><table class="fu-table trend-table"><thead><tr>${cols.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${list.map(x=>row(label(x.k),x)).join('')}</tbody><tfoot>${row(`All ${statsPeriod==='year'?'years':'months'}`,tot,'trend-tot')}</tfoot></table></div>`;
+ const months=[...new Set(all.map(r=>r.month).filter(Boolean))].sort().reverse();
+ if(trendsEmbMonth&&!months.includes(trendsEmbMonth))trendsEmbMonth='';
+ const embRows=trendsEmbMonth?all.filter(r=>r.month===trendsEmbMonth):all;
+ const embList=embBreakdown(embRows),embTot=trendTotal(embList);
+ const embTable=embList.length?`<div class="fu-table-wrap fu-clinics"><table class="fu-table trend-table"><thead><tr><th>Embryologist</th>${TREND_HEAD.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${embList.map(x=>row(x.k,x)).join('')}</tbody><tfoot>${row('All embryologists',embTot,'trend-tot')}</tfoot></table></div>`:'<div class="chart-empty">No embryologist recorded yet.</div>';
+ window._embList=embList;
+ const embMonthSel=`<select id="trendEmbMonth" aria-label="Filter by month"><option value="">All months</option>${months.map(k=>`<option value="${esc(k)}"${k===trendsEmbMonth?' selected':''}>${esc(monthLabel(k))}</option>`).join('')}</select>`;
+ const dlRow=p=>`<div class="db-stats-actions"><button type="button" class="secondary compact" id="statsXlsx${p}">⬇ Download Excel</button><button type="button" class="secondary compact" id="statsPdf${p}">⬇ Download PDF</button></div>`;
+ return `<article class="db-card db-stats">${head}${table}${dlRow('Month')}
+ <div class="db-h-row" style="margin-top:22px"><h4 class="tatx-chart-title" style="margin:0">By embryologist</h4>${embMonthSel}</div>${embTable}${dlRow('Emb')}
+ <div class="db-stats-actions db-stats-actions-both"><button type="button" class="secondary compact" id="statsXlsxBoth">⬇ Download both (Excel, 2 tabs)</button></div></article>`}
+function statsExportRows(){
+ const list=window._statsList||[],embList=window._embList||[],label=k=>statsPeriod==='year'?k:monthLabel(k);
+ const headers=[statsPeriod==='year'?'Year':'Month',...TREND_HEAD],embHeaders=['Embryologist',...TREND_HEAD];
+ return{headers,body:list.map(x=>[label(x.k),...trendCells(x)]),totRow:[`All ${statsPeriod==='year'?'years':'months'}`,...trendCells(trendTotal(list))],
+  embHeaders,embBody:embList.map(x=>[x.k,...trendCells(x)]),embTotRow:['All embryologists',...trendCells(trendTotal(embList))]}}
+// scope: 'month' = just the monthly/yearly table, 'emb' = just the embryologist table, 'both' = one
+// workbook with each as its own tab (what management asked for alongside the two standalone downloads).
+async function exportStatsExcel(scope){const{headers,body,totRow,embHeaders,embBody,embTotRow}=statsExportRows(),stamp=new Date().toISOString().slice(0,10);
+ const name=scope==='emb'?`embryologist-trends-${stamp}`:scope==='both'?`monthly-trends-${statsPeriod}-full-${stamp}`:`monthly-trends-${statsPeriod}-${stamp}`;
+ try{await loadXlsxLib();const wb=XLSX.utils.book_new();
+  if(scope!=='emb')XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet([headers,...body,totRow]),'Monthly trends');
+  if(scope!=='month')XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet([embHeaders,...embBody,embTotRow]),'By embryologist');
+  XLSX.writeFile(wb,`${name}.xlsx`)}catch(err){const fb=scope==='emb'?{headers:embHeaders,rows:[...embBody,embTotRow]}:{headers,rows:[...body,totRow]};downloadRegistry('excel',fb,name)}}
+function exportStatsPdf(scope){const{headers,body,totRow,embHeaders,embBody,embTotRow}=statsExportRows(),w=window.open('','_blank');if(!w){toast('Allow pop-ups for this site to download the PDF.');return}
+ const who=(typeof currentUser!=='undefined'&&currentUser.clientLabel)||'';
+ const tbl=(h,b)=>`<table><thead><tr>${h.map(x=>`<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${b.map(r=>`<tr>${r.map((v,i)=>`<td${i&&TREND_CLASS[i-1]?` class="${TREND_CLASS[i-1]}"`:''}>${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+ const monthBlock=scope!=='emb'?`<h1>Monthly Trends — ${statsPeriod==='year'?'year-wise':'month-wise'}</h1>${tbl(headers,[...body,totRow])}`:'';
+ const embBlock=scope!=='month'?`<h1${scope==='emb'?'':' class="h2like"'}>By embryologist</h1>${tbl(embHeaders,[...embBody,embTotRow])}`:'';
+ // The label column (Month/Embryologist) needs real room for its text; every count column needs
+ // only as much as its own number, so it's pinned to content width (width:1% + nowrap, the standard
+ // auto-table-layout trick) instead of sharing the 100% width equally with the label column - that
+ // equal split was what left big gaps around single-digit counts while squeezing "Nov 2026" onto two lines.
+ w.document.write(`<!doctype html><title>Monthly Trends</title><style>body{font:14px/1.4 Arial,Helvetica,sans-serif;padding:24px;color:#17302f}h1{font-size:19px;margin:0 0 4px}h1.h2like{font-size:15px;margin:22px 0 8px}p{margin:0 0 16px;color:#5c6b69}table{border-collapse:collapse;width:100%;margin-bottom:8px}th,td{border:1px solid #c9d6d4;padding:6px 8px;font-size:12px;text-align:left;white-space:nowrap}th{background:#eef5f4}th:not(:first-child),td:not(:first-child){width:1%;text-align:center}td.num-pass,td.num-euploid{color:#2f7a52;font-weight:700}td.num-fail,td.num-inconclusive{color:#b3261e;font-weight:700}td.num-aneuploid{color:#c0572a;font-weight:700}td.num-lowmosaic{color:#b8860b;font-weight:700}td.num-highmosaic{color:#a8741c;font-weight:700}td.num-complexmosaic{color:#8a4a1f;font-weight:700}td.num-noresult{color:#7c8781}</style><p>${esc(who)}${who?' · ':''}Generated ${new Date().toLocaleDateString('en-GB')}</p>${monthBlock}${embBlock}`);
+ w.document.close();setTimeout(()=>{w.focus();w.print()},300)}
 function breakdownHtml(){
  const rows=embryoRows();
  const grp=(keyFn)=>{const m=new Map();rows.forEach(r=>{const k=keyFn(r)||'—',x=m.get(k)||{k,patients:new Set(),n:0,t:0,i:0,p:0,l:0};x.patients.add(r.f.caseKey);x.n++;if(TRANSFERRED.includes(r.status))x.t++;if(IMPLANTED.includes(r.status))x.i++;if(CLINICAL.includes(r.status))x.p++;if(r.status==='Live birth')x.l++;m.set(k,x)});return[...m.values()]};
@@ -363,6 +581,7 @@ function breakdownHtml(){
  const clinicCard=`<article class="db-card"><div class="bk-head"><h3>By center</h3><div class="search-wrap bk-search"><span>\u2315</span><input id="bkQ" type="search" placeholder="Search center\u2026" value="${esc(bkQ)}" aria-label="Search centers"></div></div><div class="fu-table-wrap fu-clinics"><table class="fu-table"><thead><tr>${th('k','Center')}${th('patients','Patients')}${th('n','Embryos')}${th('t','Transferred')}${th('i','Implant.')}${th('p','Clin. preg.')}${th('l','Live birth')}</tr></thead><tbody>${shownC.map(x=>`<tr><td class="strong">${esc(x.k)}</td><td>${x.patients.size}</td><td>${x.n}</td><td>${x.t}</td><td>${pct(x.i,x.t)}</td><td>${pct(x.p,x.t)}</td><td>${pct(x.l,x.t)}</td></tr>`).join('')||`<tr><td colspan="7" class="chart-empty">${q?'No center matches.':'No data for these filters.'}</td></tr>`}</tbody></table></div>${!q&&all.length>10?`<div style="text-align:center;margin-top:10px"><button type="button" class="secondary compact" id="bkAllBtn">${bkAll?'Show top 10':`Show all ${all.length} clinics`}</button></div>`:''}</article>`;
  return `<div class="db-two db-two-eq">${clinicCard}${table('By month',months,'Month')}</div>`}
 function wireDash(root,redraw){
+ if(typeof renderVerticalBarChart==='function'){const el=root.querySelector('#embVbarChart');if(el)renderVerticalBarChart('#embVbarChart',window._embChartEntries||[],{color:'#0a7180',gradientTo:'#20aaa6',of:'embryos',scroll:(window._embChartEntries||[]).length>10});}
  const bq=root.querySelector('#bkQ');if(bq)bq.oninput=()=>{bkQ=bq.value;const pos=bq.selectionStart;redraw();const n=root.querySelector('#bkQ');n.focus();n.setSelectionRange(pos,pos)};
  root.querySelectorAll('[data-bsort]').forEach(h=>{const go=()=>{const k=h.dataset.bsort;if(bkKey===k)bkDir=-bkDir;else{bkKey=k;bkDir=k==='k'?1:-1}redraw()};h.onclick=go;h.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}}});
  const bab=root.querySelector('#bkAllBtn');if(bab)bab.onclick=()=>{bkAll=!bkAll;redraw()};
@@ -371,6 +590,7 @@ function wireDash(root,redraw){
   root.querySelectorAll('.mc-g,.oc-row,.dn-card,.bu-row').forEach(g=>{g.onmousemove=e=>show(g,e.clientX,e.clientY);g.onmouseleave=()=>{tp.hidden=true};g.onfocus=()=>{const r=g.getBoundingClientRect();show(g,r.left+r.width/2,r.top)};g.onblur=()=>{tp.hidden=true}})}
  const cqi=root.querySelector('#clQ');if(cqi)cqi.oninput=()=>{clQ=cqi.value;const pos=cqi.selectionStart;redraw();const n=root.querySelector('#clQ');n.focus();n.setSelectionRange(pos,pos)};
  root.querySelectorAll('[data-ft]').forEach(b=>b.onclick=()=>openTestList(b.dataset.ft,b.dataset.ft==='tera'?'TERA':'NIPS',window._ftRows||[]));
+ root.querySelectorAll('[data-stage]').forEach(el=>{const go=()=>{const s=(window._stageRows||[])[+el.dataset.stage];if(s)openStageList(s[0],s[1])};el.onclick=go;el.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}}});
  const cab=root.querySelector('#clAllBtn');if(cab)cab.onclick=()=>{clAll=!clAll;redraw()};
  root.querySelectorAll('[data-clinic]').forEach(el=>el.onclick=()=>{flt.clinic=el.dataset.clinic;redraw()});
  const gr=root.querySelector('#goRunStatus');if(gr)gr.onclick=()=>showView('home');
@@ -385,12 +605,11 @@ function wireDash(root,redraw){
 
 // ---------------- Read-only state blocks (admin / team lead see what the embryologist entered) ----------------
 const stepper=status=>`<div class="stp">${STATUSES.map(s=>{const on=s===status;return `<span class="stp-i${on?' on':''}"${on?` style="background:${OS_COLOR[s]};border-color:${OS_COLOR[s]}"`:''}>${esc(s)}</span>`}).join('')}${status?'':'<span class="stp-i on stp-none">Not entered yet</span>'}</div>`;
-const WHERE_LBL={Anderson:'Done at Anderson','Other lab':'Done at other labs','Not done':'Not done'};
 const testLine=(label,t)=>{if(!t||!t.where)return`<span class="es-t"><b>${label}</b> not recorded</span>`;if(t.where==='Not done')return`<span class="es-t"><b>${label}</b> not done</span>`;
  return `<span class="es-t"><b>${label}</b> ${t.where==='Anderson'?'done at Anderson':`done at ${esc(t.lab||'other labs')}`}${t.date?' · '+fmtDate(t.date):''}${t.biopsyTime?' · biopsy '+esc(t.biopsyTime):''}${t.result?' · result: '+esc(t.result):''}${t.note?' · '+esc(t.note):''}</span>`};
 const whoWhen=o=>o&&o.at?`Updated${o.by?' by <b>'+esc(o.by)+'</b>':''} on ${fmtDate(String(o.at).slice(0,10))}`:'Not entered yet';
 function embryoState(e,o){o=o||{};
- return `<div class="es"><div class="es-head"><strong>${esc(e.label)}</strong>${resChip(e.result)}<span class="es-who">${whoWhen(o)}</span></div>${stepper(o.status||'')}<div class="es-meta">${o.date?`<span class="es-t"><b>Outcome date</b> ${fmtDate(o.date)}</span>`:''}${o.note?`<span class="es-t"><b>Note</b> ${esc(o.note)}</span>`:''}${testLine('TERA',o.tests?.tera)}${testLine('NIPS',o.tests?.nips)}</div>${(o.history||[]).length?`<details class="es-hist"><summary>History (${o.history.length})</summary>${histHtml(o.history)}</details>`:''}</div>`}
+ return `<div class="es"><div class="es-head"><strong>${esc(e.label)}</strong>${resChip(e.result)}<span class="es-who">${whoWhen(o)}</span></div>${stepper(o.status||'')}<div class="es-meta">${o.date?`<span class="es-t"><b>Outcome date</b> ${fmtDate(o.date)}</span>`:''}${o.note?`<span class="es-t"><b>Note</b> ${esc(o.note)}</span>`:''}${FURTHER_TESTING_ENABLED?testLine('TERA',o.tests?.tera)+testLine('NIPS',o.tests?.nips):''}</div>${(o.history||[]).length?`<details class="es-hist"><summary>History (${o.history.length})</summary>${histHtml(o.history)}</details>`:''}</div>`}
 function openResultDialog(f){
  const d=dlgEl(),om=outcomeMap(f);
  d.innerHTML=`<div class="vu-dhead"><div><h3>${esc(f.patient||'Patient')}</h3><small>${esc(f.clinic||'')}${f.test?' · '+esc(f.test):''}${f.embryologist?' · embryologist '+esc(f.embryologist):''}</small></div><div>${chip(taskStatus(f))} <button type="button" class="secondary compact" data-close>Close</button></div></div>
@@ -437,9 +656,14 @@ window.renderFollowupView=async function(g,view){
  const title={followup:'Clinical follow-up',fuTasks:'Follow-up tasks',fuDash:'Outcomes',dashboard:'Home'}[view];
  const ht=document.getElementById('genericHeaderTitle');if(ht)ht.textContent=title;
  const mh=document.getElementById('mainHeader');if(mh)mh.classList.toggle('hidden',view==='dashboard'||view==='fuDash'||view==='fuTasks'||view==='followup');
- g.innerHTML='<div class="generic-card wide-card fu-view"><div class="chart-empty">Loading follow-up data…</div></div>';
- await loadFollowups(true);
+ // Data already in memory from an earlier visit this session - render it immediately instead of
+ // re-showing "Loading follow-up data..." and blocking on a fresh fetch every single time Home
+ // (or any follow-up view) is opened; refresh quietly in the background instead, further down.
+ const hadData=FU.loaded;
+ g.innerHTML=`<div class="generic-card wide-card fu-view">${hadData?'':'<div class="chart-empty">Loading follow-up data…</div>'}</div>`;
+ if(!hadData)await loadFollowups(true);
  const card=g.querySelector('.fu-view');
+ if(!card)return;   // user navigated to a different view while loadFollowups(true) was in flight
  const draw=()=>{
   const tab=view==='followup'?'monitor':view==='fuTasks'?'tasks':'dash';
   dashHome=view==='dashboard';
@@ -447,7 +671,8 @@ window.renderFollowupView=async function(g,view){
   card.innerHTML=seg+`<div class="fu-pane">${tab==='monitor'?monitorHtml():tab==='tasks'?tasksHtml():dashHtml()}</div>`;
   const sub=card.querySelector('#fuSub');if(sub)sub.onclick=e=>{const b=e.target.closest('[data-t]');if(!b)return;subTab=b.dataset.t;draw()};
   if(tab==='monitor')wireMonitor(card,draw);else if(tab==='tasks')wireTasks(card,draw);else wireDash(card,draw)};
- draw()};
+ draw();
+ if(hadData)loadFollowups(true).then(()=>{if(g.querySelector('.fu-view')===card)draw()}).catch(()=>{})};
 
 // ---------------- Embryo tracking (client login): where each embryo is until its report is sent ----------------
 const TRK_STAGES=[[0,'Awaiting sample','Not received yet'],[1,'Sample received','WGA is next'],[2,'WGA done','Sequencing is next'],[3,'Report being prepared','Sequencing is done'],[4,'Report sent','Outcome can be recorded']];
@@ -493,11 +718,6 @@ const trkHistory=(list,title)=>{const d=document.getElementById('patientDialog')
 // Landing page for a client login: a bigger welcome, the same live counts the tracker uses,
 // big buttons to the other client pages (so the thin sidebar isn't the only way in), and a
 // plain-language walk-through of the PGT-A pipeline - the transparency this app exists to give.
-const HOME_TILES=[
- ['fuTrack','Embryo tracking','Live status for every embryo - from arrival to the day your report is sent.','nav-client__embryo-tracking'],
- ['fuTasks','Follow-up tasks','Share the pregnancy outcome for each embryo once you know it.','nav-client__followup'],
- ['fuDash','Outcomes','See your center\'s overall outcome trends across every embryo.','nav-client__outcomes'],
- ['trfs','Digital TRF','Submit or review a test requisition form for a new sample.','nav-client__trf']];
 const HOME_STEPS=[
  ['stages__received','Sample received','Your embryo biopsy arrives at our lab and is logged against your patient.'],
  ['stages__wga','WGA','Whole-genome amplification prepares the sample\'s DNA for sequencing.'],
@@ -510,7 +730,8 @@ const HOME_TESTS=[
  {icon:'tests-transfers__pgt-m',name:'PGT-M',q:'Has a known familial condition been inherited?',desc:'A family-specific assay checks the disease-causing variant and linked markers as appropriate.'}];
 const HOME_TESTS_PAIR=[
  {icon:'tests-transfers__embryosure',name:'EmbryoSure',q:'What deeper insights can your sample provide?',desc:'CNV + SNP analysis adds ploidy, contamination and parental-origin insights within the agreed assay scope.'},
- {icon:'departments__hla',name:'PGT-M + HLA',q:'Is HLA compatibility also needed?',desc:'Assesses the familial condition and HLA compatibility with an affected sibling, with specialist planning.'}];
+ {icon:'departments__hla',name:'PGT-M + HLA',q:'Is HLA compatibility also needed?',desc:'Assesses the familial condition and HLA compatibility with an affected sibling, with specialist planning.'},
+ {icon:'tests-transfers__hla-c-typing',name:'PGT-HLA-C',q:'Is HLA compatibility the only answer needed?',desc:'HLA C typing alone, to find embryos compatible with an affected sibling for possible donor use.'}];
 window.renderClientHome=async function(g){
  const ht=document.getElementById('genericHeaderTitle');if(ht)ht.textContent='';
  const mh=document.getElementById('mainHeader');if(mh)mh.classList.add('hidden');
@@ -519,60 +740,62 @@ window.renderClientHome=async function(g){
  const clinic=(typeof currentUser!=='undefined'&&currentUser.clientLabel)||'';
  const isEmb=typeof currentUser!=='undefined'&&currentUser.role==='embryologist';
  const welcomeName=clinic||(isEmb&&currentUser.embryologistName)||'';
- const tiles=HOME_TILES.map(([view,title,desc,icon])=>`<button type="button" class="home-tile" data-go="${view}"><span class="home-tile-icon"><img src="/static/assets/icons/${icon}.png" alt=""></span><span class="home-tile-text"><strong>${esc(title)}</strong><small>${esc(desc)}</small></span><span class="home-tile-arrow">→</span></button>`).join('');
  const steps=HOME_STEPS.map(([icon,label,desc])=>`<div class="home-step"><img src="/static/assets/icons/${icon}.png" alt=""><strong>${esc(label)}</strong><small>${esc(desc)}</small></div>`).join('');
  const _testCard=t=>`<div class="home-test-card"><div class="home-test-card-head"><img class="home-test-card-img" src="/static/assets/icons/${t.icon}.png" alt=""></div><div class="home-test-card-body"><p class="home-test-card-name">${esc(t.name)}</p><p class="home-test-card-q">${esc(t.q)}</p><p class="home-test-card-desc">${esc(t.desc)}</p></div></div>`;
  const allTestCards=[...HOME_TESTS,...HOME_TESTS_PAIR].map(_testCard).join('');
- const _brand=window._clientBrand||null;
- const _heroRight=_brand?.logo
-   ?`<img src="${_brand.logo}" alt="${esc(clinic)}" class="home-hero-logo">`
-   :`<div class="home-hero-deco"><svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="24" cy="24" r="10" stroke="white" stroke-width="2" opacity=".9"/><circle cx="24" cy="24" r="18" stroke="white" stroke-width="1.2" opacity=".4"/><circle cx="24" cy="24" r="4" fill="white" opacity=".9"/><line x1="24" y1="6" x2="24" y2="14" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity=".6"/><line x1="24" y1="34" x2="24" y2="42" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity=".6"/><line x1="6" y1="24" x2="14" y2="24" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity=".6"/><line x1="34" y1="24" x2="42" y2="24" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity=".6"/></svg></div>`;
- card.innerHTML=`<div class="home-hero"><div class="home-hero-text"><h1>${welcomeName?`Welcome, <span>${esc(welcomeName)}</span>!`:'Welcome to EmbryoMatrix'}</h1></div>${_heroRight}</div>
+ card.innerHTML=`<div class="home-hero"><div class="home-hero-text"><h1>${welcomeName?`Welcome, <span>${esc(welcomeName)}</span>!`:'Welcome to EmbryoMatrix'}</h1></div></div>
  <div class="home-tests-section"><h2 class="home-tests-heading">Tests by Anderson</h2><div class="home-test-grid">${allTestCards}</div></div>
  <div class="home-steps-card"><h3>How a PGT-A sample moves through our lab</h3><div class="home-steps">${steps}</div></div>`;
- card.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
 };
 window.renderEmbryoTracker=async function(g){
  const ht=document.getElementById('genericHeaderTitle');if(ht)ht.textContent='Embryo tracking';
  const mh=document.getElementById('mainHeader');if(mh)mh.classList.add('hidden');
  g.innerHTML='<div class="generic-card wide-card fu-view trk"><div class="chart-empty">Loading your embryos\u2026</div></div>';
- const card=g.querySelector('.trk');let items=[],stage='',q='',view='embryo',filterTest='',filterSeq='';
+ const card=g.querySelector('.trk');let items=[],stage='',q='',view='embryo',filterTest='',filterSeq='',filterBranch='';
  try{const r=await fetch('/api/my-embryos');if(!r.ok)throw 0;items=(await r.json()).items||[]}catch(e){card.innerHTML='<div class="chart-empty">Could not load your embryos. Please try again.</div>';return}
  const draw=()=>{
   const needle=q.trim().toLowerCase();
   // with no stage chosen the list shows every embryo, the ones still waiting for their report first
   const stageMatch=i=>stage===''||(stage==='processed'?i.stage>=2:stage==='released'?i.stage===4:i.stage===+stage);
-  const list=items.filter(i=>stageMatch(i)&&(!filterTest||i.test===filterTest)&&(!filterSeq||i.sequencer===filterSeq)&&(!needle||`${i.patient} ${i.embryo} ${i.sampleId} ${i.test}`.toLowerCase().includes(needle))).sort((a,b)=>(a.stage===4)-(b.stage===4));
+  const list=items.filter(i=>stageMatch(i)&&(!filterTest||i.test===filterTest)&&(!filterSeq||i.sequencer===filterSeq)&&(!filterBranch||i.branch===filterBranch)&&(!needle||`${i.patient} ${i.embryo} ${i.sampleId} ${i.test} ${i.branch}`.toLowerCase().includes(needle))).sort((a,b)=>(a.stage===4)-(b.stage===4)||(a.branch||'').localeCompare(b.branch||''));
   const uniq=a=>[...new Set(a.filter(Boolean))].join(', ');
   // A "patient" is one Anderson registration (its case / sample ID), NOT the typed name: the same
   // name can be two separate patients (two submissions, or two different people who share a name),
   // so grouping by name would wrongly merge them. Fall back to the name only if an ID is missing.
   const gkey=i=>(i.caseId||i.sampleId||'').trim().toUpperCase()||('NAME:'+i.patient.trim().toUpperCase());
+  // Branch only means anything (and so only needs a column/filter) for a client-admin login that
+  // sees every branch of its brand - a single-branch login's items are all the same one branch.
+  const branches=[...new Set(items.map(i=>i.branch).filter(Boolean))].sort(),showBranch=branches.length>1;
   let table;
   if(view==='patient'){
    const by=new Map();list.forEach(i=>{const k=gkey(i);if(!by.has(k))by.set(k,[]);by.get(k).push(i)});
-   const pats=[...by.values()].sort((x,y)=>(Math.min(...x.map(i=>i.stage))===4)-(Math.min(...y.map(i=>i.stage))===4)||x[0].patient.localeCompare(y[0].patient));
+   const pats=[...by.values()].sort((x,y)=>(Math.min(...x.map(i=>i.stage))===4)-(Math.min(...y.map(i=>i.stage))===4)||(x[0].branch||'').localeCompare(y[0].branch||'')||x[0].patient.localeCompare(y[0].patient));
    const pills=g=>TRK_STAGES.map(([k])=>[k,g.filter(i=>i.stage===k).length]).filter(([,n])=>n).map(([k,n])=>`<span class="trk-pill s${k}">${n} \u00b7 ${esc(TRK_NOW[k])}</span>`).join(' ');
    // The soonest report still outstanding for this patient - once every embryo has been reported, say so plainly instead of a date.
    const nextEta=g=>{const open=g.filter(i=>i.stage<4).map(trkDueDate).filter(Boolean);if(!open.length)return{text:'All reports sent',tone:'done'};const d=new Date(Math.min(...open)),today=new Date();today.setHours(0,0,0,0);const days=Math.round((d-today)/864e5);return{text:trkDateText(d),tone:days<0?'late':days<=2?'soon':'ontrack'}};
-   const rows=pats.map(g=>{const eta=nextEta(g);return `<tr class="trk-prow" data-p="${esc(g[0].patient)}" data-aid="${esc(gkey(g[0]))}" title="Open this patient's embryo history"><td><strong>${esc(g[0].patient)}</strong></td><td><b>${g.length}</b></td><td>${pills(g)}</td><td><span class="trk-eta ${eta.tone}">${esc(eta.text)}</span></td><td>${esc(uniq(g.map(i=>i.sampleId)))||'\u2014'}</td><td>${esc(uniq(g.map(i=>i.test)))||'\u2014'}</td><td>${esc(uniq(g.map(i=>i.sequencer)))||'\u2014'}</td><td>${esc(uniq(g.map(i=>i.biopsy)))||'\u2014'}</td><td>${esc(uniq(g.map(i=>i.received)))||'\u2014'}</td><td>${esc(uniq(g.map(i=>i.reported)))||'\u2014'}</td></tr>`}).join('');
+   const rows=pats.map(g=>{const eta=nextEta(g);return `<tr class="trk-prow" data-p="${esc(g[0].patient)}" data-aid="${esc(gkey(g[0]))}" title="Open this patient's embryo history"><td><strong>${esc(g[0].patient)}</strong></td>${showBranch?`<td>${esc(uniq(g.map(i=>i.branch)))||'\u2014'}</td>`:''}<td><b>${g.length}</b></td><td>${pills(g)}</td><td><span class="trk-eta ${eta.tone}">${esc(eta.text)}</span></td><td>${esc(uniq(g.map(i=>i.sampleId)))||'\u2014'}</td><td>${esc(uniq(g.map(i=>i.test)))||'\u2014'}</td><td>${esc(uniq(g.map(i=>i.sequencer)))||'\u2014'}</td><td>${esc(uniq(g.map(i=>i.biopsy)))||'\u2014'}</td><td>${esc(uniq(g.map(i=>i.received)))||'\u2014'}</td><td>${esc(uniq(g.map(i=>i.reported)))||'\u2014'}</td></tr>`}).join('');
    const mob=window.matchMedia('(max-width:700px)').matches;
-   if(mob)table=pats.length?`<div class="trk-mlist">${pats.map(g=>{const eta=nextEta(g);return `<div class="trk-mcard trk-prow" data-p="${esc(g[0].patient)}" data-aid="${esc(gkey(g[0]))}"><div class="trk-mtop"><strong>${esc(g[0].patient)}</strong><b>${g.length} embryo${g.length===1?'':'s'}</b></div><div class="trk-mpills">${pills(g)}<span class="trk-eta ${eta.tone}">${esc(eta.text)}</span></div><div class="trk-mgrid"><span>Sample ID</span><b>${esc(uniq(g.map(i=>i.sampleId)))||'\u2014'}</b><span>Test</span><b>${esc(uniq(g.map(i=>i.test)))||'\u2014'}</b><span>Biopsy</span><b>${esc(uniq(g.map(i=>i.biopsy)))||'\u2014'}</b><span>Report released</span><b>${esc(uniq(g.map(i=>i.reported)))||'\u2014'}</b></div></div>`}).join('')}</div>`:'';
-   else table=pats.length?`<div class="fu-table-wrap trk-wrap"><table class="fu-table trk-table"><thead><tr><th>Patient</th><th>Embryos</th><th>Status</th><th>Next report</th><th>Sample ID</th><th>Test</th><th>Sequencer</th><th>Date of biopsy</th><th>Sample received</th><th>Report released</th></tr></thead><tbody>${rows}</tbody></table></div>`:'';
+   if(mob)table=pats.length?`<div class="trk-mlist">${pats.map(g=>{const eta=nextEta(g);return `<div class="trk-mcard trk-prow" data-p="${esc(g[0].patient)}" data-aid="${esc(gkey(g[0]))}"><div class="trk-mtop"><strong>${esc(g[0].patient)}</strong><b>${g.length} embryo${g.length===1?'':'s'}</b></div><div class="trk-mpills">${pills(g)}<span class="trk-eta ${eta.tone}">${esc(eta.text)}</span></div><div class="trk-mgrid">${showBranch?`<span>Branch</span><b>${esc(uniq(g.map(i=>i.branch)))||'\u2014'}</b>`:''}<span>Sample ID</span><b>${esc(uniq(g.map(i=>i.sampleId)))||'\u2014'}</b><span>Test</span><b>${esc(uniq(g.map(i=>i.test)))||'\u2014'}</b><span>Biopsy</span><b>${esc(uniq(g.map(i=>i.biopsy)))||'\u2014'}</b><span>Report released</span><b>${esc(uniq(g.map(i=>i.reported)))||'\u2014'}</b></div></div>`}).join('')}</div>`:'';
+   else table=pats.length?`<div class="fu-table-wrap trk-wrap"><table class="fu-table trk-table"><thead><tr><th>Patient</th>${showBranch?'<th>Branch</th>':''}<th>Embryos</th><th>Status</th><th>Next report</th><th>Sample ID</th><th>Test</th><th>Sequencer</th><th>Date of biopsy</th><th>Sample received</th><th>Report released</th></tr></thead><tbody>${rows}</tbody></table></div>`:'';
   }else{
-   const head=TRK_COLS.map(([h])=>`<th>${h}</th>`).join(''),rows=list.map((i,n)=>`<tr class="trk-erow" data-n="${n}" title="Open this embryo's history">${TRK_COLS.map(([,f],k)=>{const v=f(i);return `<td>${k<4?v:(esc(v)||'\u2014')}</td>`}).join('')}</tr>`).join('');
-   table=!list.length?'':window.matchMedia('(max-width:700px)').matches?`<div class="trk-mlist">${list.map((i,n)=>`<div class="trk-mcard trk-erow" data-n="${n}"><div class="trk-mtop"><strong>${esc(i.patient)}</strong><b>${esc(i.embryo)}</b><span class="trk-eta ${trkEta(i).tone}">${esc(trkEta(i).text)}</span></div>${trkTrack(i)}<div class="trk-mgrid"><span>Sample ID</span><b>${esc(i.sampleId)||'\u2014'}</b><span>Test</span><b>${esc(i.test)||'\u2014'}</b><span>Sample received</span><b>${esc(i.received)||'\u2014'}</b><span>WGA done</span><b>${esc(i.wga)||'\u2014'}</b><span>Sequencing</span><b>${esc(i.sequenced)||'\u2014'}</b><span>Report released</span><b>${esc(i.reported)||'\u2014'}</b></div></div>`).join('')}</div>`:`<div class="fu-table-wrap trk-wrap"><table class="fu-table trk-table"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+   const cols=showBranch?[...TRK_COLS,['Branch',i=>i.branch]]:TRK_COLS;
+   const head=cols.map(([h])=>`<th>${h}</th>`).join(''),rows=list.map((i,n)=>`<tr class="trk-erow" data-n="${n}" title="Open this embryo's history">${cols.map(([,f],k)=>{const v=f(i);return `<td>${k<4?v:(esc(v)||'\u2014')}</td>`}).join('')}</tr>`).join('');
+   table=!list.length?'':window.matchMedia('(max-width:700px)').matches?`<div class="trk-mlist">${list.map((i,n)=>`<div class="trk-mcard trk-erow" data-n="${n}"><div class="trk-mtop"><strong>${esc(i.patient)}</strong><b>${esc(i.embryo)}</b><span class="trk-eta ${trkEta(i).tone}">${esc(trkEta(i).text)}</span></div>${trkTrack(i)}<div class="trk-mgrid">${showBranch?`<span>Branch</span><b>${esc(i.branch)||'\u2014'}</b>`:''}<span>Sample ID</span><b>${esc(i.sampleId)||'\u2014'}</b><span>Test</span><b>${esc(i.test)||'\u2014'}</b><span>Sample received</span><b>${esc(i.received)||'\u2014'}</b><span>WGA done</span><b>${esc(i.wga)||'\u2014'}</b><span>Sequencing</span><b>${esc(i.sequenced)||'\u2014'}</b><span>Report released</span><b>${esc(i.reported)||'\u2014'}</b></div></div>`).join('')}</div>`:`<div class="fu-table-wrap trk-wrap"><table class="fu-table trk-table"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
   }
-  const patientCount=new Set(items.map(gkey)).size,processed=items.filter(i=>i.stage>=2).length,released=items.filter(i=>i.stage===4).length;
+  // A "report released" count is patients, never embryos (one patient can have several embryos,
+  // but her report is one report) - a patient only counts once every one of her embryos has reached
+  // stage 4; the "Show only these" click below still filters to the stage-4 embryo rows themselves.
+  const patGroups=new Map();items.forEach(i=>{const k=gkey(i);if(!patGroups.has(k))patGroups.set(k,[]);patGroups.get(k).push(i)});
+  const patientCount=patGroups.size,processed=items.filter(i=>i.stage>=2).length,released=[...patGroups.values()].filter(g=>g.every(i=>i.stage===4)).length;
   const statCard=(key,label,v,tone,icon,clickable)=>`<article class="run-stat tone-${tone}${v?'':' is-zero'}${clickable?' trk-stat-click':''}${clickable&&stage===key?' is-active':''}"${clickable?` data-filter="${key}" role="button" tabindex="0" title="${stage===key?'Click to clear this filter':'Show only these'}"`:''}><div><small>${label}</small><strong>${v.toLocaleString()}</strong></div><span class="run-stat-icon">${icon}</span></article>`;
-  const statsHtml=items.length?`<div class="run-stats trk-stats">${statCard('','Patients',patientCount,'blue',RUN_ICON_PERSON,false)}${statCard('','Embryos',items.length,'teal',RUN_ICON_TOTAL,false)}${statCard('processed','Processed',processed,'amber','<img class="ico" src="/static/assets/icons/trk-stat__processed.png" alt="">',true)}${statCard('released','Reports released',released,'green','<img class="ico" src="/static/assets/icons/trk-stat__reports-released.png" alt="">',true)}</div>`:'';
+  const quickStats=items.length?`<div class="run-stats trk-stats">${statCard('','Patients',patientCount,'blue',RUN_ICON_PERSON,false)}${statCard('','Embryos',items.length,'teal',RUN_ICON_TOTAL,false)}${statCard('processed','Processed',processed,'amber','<img class="ico" src="/static/assets/icons/trk-stat__processed.png" alt="">',true)}${statCard('released','Reports released',released,'green','<img class="ico" src="/static/assets/icons/trk-stat__reports-released.png" alt="">',true)}</div>`:'';
   const tests=[...new Set(items.map(i=>i.test).filter(Boolean))].sort();
   const seqs=[...new Set(items.map(i=>i.sequencer).filter(Boolean))].sort();
   const selOpts=(vals,cur)=>vals.map(v=>`<option value="${esc(v)}"${cur===v?' selected':''}>${esc(v)}</option>`).join('');
-  card.innerHTML=`${statsHtml}<div class="trk-tools">`+`<div class="prep-segments"><button type="button" class="prep-seg${view==='embryo'?' active':''}" data-v="embryo">Embryo view</button><button type="button" class="prep-seg${view==='patient'?' active':''}" data-v="patient">Patient view</button></div><div class="search-wrap"><span>\u2315</span><input id="trkQ" type="search" placeholder="Search patient, embryo or sample ID\u2026" value="${esc(q)}" autocomplete="off"></div><select id="trkTestF" class="trk-filter-sel"><option value="">All tests</option>${selOpts(tests,filterTest)}</select><select id="trkSeqF" class="trk-filter-sel"><option value="">All sequencers</option>${selOpts(seqs,filterSeq)}</select>${(filterTest||filterSeq)?'<button type="button" class="trk-clear-filters">Clear filters</button>':''}</div>
+  card.innerHTML=`${quickStats}<div class="trk-tools">`+`<div class="prep-segments"><button type="button" class="prep-seg${view==='embryo'?' active':''}" data-v="embryo">Embryo view</button><button type="button" class="prep-seg${view==='patient'?' active':''}" data-v="patient">Patient view</button></div><div class="search-wrap"><span>\u2315</span><input id="trkQ" type="search" placeholder="Search patient, embryo or sample ID\u2026" value="${esc(q)}" autocomplete="off"></div>${showBranch?`<select id="trkBranchF" class="trk-filter-sel"><option value="">All branches</option>${selOpts(branches,filterBranch)}</select>`:''}<select id="trkTestF" class="trk-filter-sel"><option value="">All tests</option>${selOpts(tests,filterTest)}</select><select id="trkSeqF" class="trk-filter-sel"><option value="">All sequencers</option>${selOpts(seqs,filterSeq)}</select>${(filterTest||filterSeq||filterBranch)?'<button type="button" class="trk-clear-filters">Clear filters</button>':''}</div>
   ${stage?`<div class="trk-filter-chip">Showing ${stage==='processed'?'processed':'reports released'} only <button type="button" id="trkClearFilter">\u00d7 Clear</button></div>`:''}
   ${table||`<div class="tk-empty"><h3>${items.length?'Nothing here':'No embryos yet'}</h3><p>${items.length?'Try another search.':'Embryos appear here once your samples are in our sheet.'}</p></div>`}`;
-  card.querySelectorAll('[data-v]').forEach(b=>b.onclick=()=>{view=b.dataset.v;draw()});
+  card.querySelectorAll('.prep-seg[data-v]').forEach(b=>b.onclick=()=>{view=b.dataset.v;draw()});
   card.querySelectorAll('.trk-stat-click').forEach(el=>{const go=()=>{stage=stage===el.dataset.filter?'':el.dataset.filter;draw()};el.onclick=go;el.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}}});
   const clr=card.querySelector('#trkClearFilter');if(clr)clr.onclick=()=>{stage='';draw()};
   card.querySelectorAll('.trk-erow').forEach(r=>r.onclick=()=>trkHistory([list[+r.dataset.n]]));
@@ -580,7 +803,23 @@ window.renderEmbryoTracker=async function(g){
   const inp=card.querySelector('#trkQ');if(inp){inp.oninput=()=>{q=inp.value;const pos=inp.selectionStart;draw();const n=card.querySelector('#trkQ');n.focus();n.setSelectionRange(pos,pos)}}
   const tf=card.querySelector('#trkTestF');if(tf)tf.onchange=()=>{filterTest=tf.value;draw()};
   const sf=card.querySelector('#trkSeqF');if(sf)sf.onchange=()=>{filterSeq=sf.value;draw()};
-  const cf=card.querySelector('.trk-clear-filters');if(cf)cf.onclick=()=>{filterTest='';filterSeq='';draw()}};
+  const brf=card.querySelector('#trkBranchF');if(brf)brf.onchange=()=>{filterBranch=brf.value;draw()};
+  const cf=card.querySelector('.trk-clear-filters');if(cf)cf.onclick=()=>{filterTest='';filterSeq='';filterBranch='';draw()}};
+ draw()};
+
+// ---------------- Monthly Trends (client login): its own page, separate from Embryo tracking ----------------
+window.renderMonthlyTrends=async function(g){
+ const ht=document.getElementById('genericHeaderTitle');if(ht)ht.textContent='Monthly Trends';
+ const mh=document.getElementById('mainHeader');if(mh)mh.classList.add('hidden');
+ g.innerHTML='<div class="generic-card wide-card fu-view trk"><div class="chart-empty">Loading your embryos…</div></div>';
+ const card=g.querySelector('.trk');
+ try{const r=await fetch('/api/my-embryos');if(!r.ok)throw 0;trkItems=(await r.json()).items||[]}catch(e){card.innerHTML='<div class="chart-empty">Could not load your embryos. Please try again.</div>';return}
+ const draw=()=>{
+  card.innerHTML=trkItems.length?statsHtml():'<div class="tk-empty"><h3>No embryos yet</h3><p>Trends appear here once your samples are in our sheet.</p></div>';
+  const spt=card.querySelector('#statsPerTog');if(spt)spt.onclick=e=>{const b=e.target.closest('[data-v]');if(!b)return;statsPeriod=b.dataset.v;draw()};
+  const tem=card.querySelector('#trendEmbMonth');if(tem)tem.onchange=()=>{trendsEmbMonth=tem.value;draw()};
+  [['statsXlsxMonth','month'],['statsXlsxEmb','emb'],['statsXlsxBoth','both']].forEach(([id,scope])=>{const b=card.querySelector('#'+id);if(b)b.onclick=()=>{b.disabled=true;exportStatsExcel(scope).finally(()=>{b.disabled=false})}});
+  [['statsPdfMonth','month'],['statsPdfEmb','emb']].forEach(([id,scope])=>{const b=card.querySelector('#'+id);if(b)b.onclick=()=>exportStatsPdf(scope)})};
  draw()};
 
 // ---------------- Patient page section ----------------
