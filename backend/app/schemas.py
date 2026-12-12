@@ -51,3 +51,4 @@ class NewSampleIn(BaseModel):
     emptyTubes: str = ""
     trfReceived: str = ""
     remarks: str = ""
+    month: str = ""

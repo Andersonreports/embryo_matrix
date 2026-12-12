@@ -527,6 +527,23 @@ def _iso_to_dmy(dt: str) -> str:
         return f"{d}.{m}.{y}"
     return ""
 
+def _norm_date_text(raw) -> str:
+    """A sheet date cell is either a real datetime (str()'s to 'YYYY-MM-DD ...', always zero-padded)
+    or hand-typed text with inconsistent zero-padding ('2-02-2026' next to '01-02-2026' in the same
+    column) - both become 'DD-MM-YYYY' so a client-facing table never shows two digit-widths at once."""
+    s = str(raw or "").strip()
+    if not s:
+        return s
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T]|$)", s)
+    if m:
+        y, mo, d = m.groups()
+        return f"{int(d):02d}-{int(mo):02d}-{y}"
+    m = re.match(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$", s)
+    if m:
+        d, mo, y = m.groups()
+        return f"{int(d):02d}-{int(mo):02d}-{y}"
+    return s
+
 def _iso_to_dmy_dash(dt: str) -> str:
     """'2027-12-20T18:30:00.000Z' or '2027-12-20' → '20-12-2027' (registry date format)."""
     s = (dt or "")[:10]
@@ -1494,9 +1511,9 @@ NEW_SAMPLE_TO_IT = {
     "receivedDate": "received_date", "receivedBy": "received_by", "biopsyDate": "date_of_biopsy",
     "center": "center_name", "embryologist": "embryologist_name",
     "controlTag": "control_tag", "emptyTubes": "empty_tubes",
-    "remarks": "remarks",
+    "remarks": "remarks", "month": "month",
 }
-NEW_SAMPLE_OPTIONAL = {"center", "embryologist", "controlTag", "emptyTubes", "remarks"}
+NEW_SAMPLE_OPTIONAL = {"center", "embryologist", "controlTag", "emptyTubes", "remarks", "month"}
 
 def _new_sample_it_rows(values: dict, names: list, by: str = "Unknown", for_bulk: bool = False) -> list:
     """One IT PGS-table row per embryo tag, in the shape insert_pgs_nipgs_sample_data_single /
@@ -1512,6 +1529,13 @@ def _new_sample_it_rows(values: dict, names: list, by: str = "Unknown", for_bulk
             sample_data[it_field] = (v or None) if key in NEW_SAMPLE_OPTIONAL else v
         sample_data["embryo_name"] = tag
         sample_data["number_of_embryos"] = "1"
+        # IT's month column, so the sample lands in its own month's listing there instead of
+        # going in blank (confirmed 2026-12-12: Add Sample never sent this at all before). The
+        # bulk-upload sheet's own Month column is the real source of truth (a lab month can span
+        # into the next calendar month, e.g. late-Nov received samples logged under December); a
+        # single Add Sample has no such field, so fall back to the received date's own YYYY-MM.
+        if not sample_data.get("month"):
+            sample_data["month"] = _month_from_date(values.get("receivedDate")) or None
         # IT's single-insert endpoint wants is_trfattached ("Yes" in the form means a date was
         # filled in; "No" leaves trfReceived blank) - but confirmed with IT 2026-12-11: their
         # pgs_nipgs_sample_list table has no such column, and the bulk endpoint does a raw
@@ -1665,6 +1689,7 @@ BULK_XLSX_COLUMNS = [
     ("sampleId", "Anderson ID", {"andersonid", "sampleid"}),
     ("patient", "Patient Name", {"patientname", "patient"}),
     ("test", "Test Name", {"testname", "test"}),
+    ("month", "Month", {"month"}),
     ("embryos", "Number Of Embryos", {"numberofembryos", "noofembryos", "embryos"}),
     ("embryoTags", "Embryo Tags", {"embryotags", "embryotag", "embryoname", "embryo"}),
     ("receivedDate", "Date Sample Received", {"datesamplereceived", "receiveddate", "datereceived"}),
@@ -1693,11 +1718,22 @@ def _xlsx_date(v) -> str:
         return f"{y}-{int(mo):02d}-{int(d):02d}"
     return s
 
+def _xlsx_month(v) -> str:
+    """A Month cell -> 'YYYY-MM', accepting a real date, '2026-12', or a sheet tab name like
+    'December 2026' (the working sheet's own tabs are named that way). "" if none of those parse -
+    _new_sample_it_rows falls back to the received date's own month in that case."""
+    if isinstance(v, datetime):
+        return v.strftime("%Y-%m")
+    s = str(v or "").strip()
+    if re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", s):
+        return s
+    return _month_of(s)
+
 def _new_samples_bulk_template_xlsx() -> tuple[bytes, str]:
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
     example = {"sampleId": "HYP0000012345", "patient": "Example Patient", "test": "PGT-A",
-               "embryos": "3", "embryoTags": "E1, E2, E3", "receivedDate": "2026-12-05",
+               "month": "2026-12", "embryos": "3", "embryoTags": "E1, E2, E3", "receivedDate": "2026-12-05",
                "receivedBy": "Jane Doe", "biopsyDate": "2026-12-01", "center": "Example Clinic",
                "embryologist": "Jane Doe"}
     wb = Workbook()
@@ -1713,7 +1749,9 @@ def _new_samples_bulk_template_xlsx() -> tuple[bytes, str]:
     note_col = len(BULK_XLSX_COLUMNS) + 2
     ws.cell(4, note_col, "One row per patient. List every embryo tag for that patient in the Embryo "
                          "Tags column, separated by commas (e.g. E1, E2, E3). Leave Date TRF Received "
-                         "blank if the TRF hasn't come in yet.").font = Font(italic=True, size=10, color="666666")
+                         "blank if the TRF hasn't come in yet. Month can be '2026-12' or 'December 2026' "
+                         "- leave it blank to use the Date Sample Received month instead."
+                         ).font = Font(italic=True, size=10, color="666666")
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue(), "Add_Samples_Bulk_Template.xlsx"
@@ -1750,7 +1788,8 @@ def _parse_bulk_xlsx(data: bytes) -> list:
         vals = {}
         for i, key in col_map.items():
             v = row[i] if i < len(row) else None
-            vals[key] = _xlsx_date(v) if key in BULK_XLSX_DATE_KEYS else str(v or "").strip()
+            vals[key] = (_xlsx_date(v) if key in BULK_XLSX_DATE_KEYS else
+                         _xlsx_month(v) if key == "month" else str(v or "").strip())
         if not vals.get("sampleId"):
             continue
         tags = [t.strip() for t in re.split(r"[,;/]+", vals.get("embryoTags", "")) if t.strip()]
@@ -3219,7 +3258,10 @@ def _embryologist_sees(db: Session, user: dict, f: Followup) -> bool:
 
 # --- Embryos assigned to an embryologist (from the sample sheet) ---
 # Same spelling-variant -> real-name map as EMBRYOLOGIST_ALIASES in frontend/app.js (keep the two in step).
-_EMB_ALIASES = {'SINDHUJA': 'SINDHUJA N S', 'SINDHIYA': 'SINDHUJA N S', 'SINDHIYANS': 'SINDHUJA N S', 'SIADHUDA': 'SINDHUJA N S', 'DRNSSINDHUJA': 'SINDHUJA N S', 'SINOHUJANS': 'SINDHUJA N S', 'SINDHUJANS': 'SINDHUJA N S', 'CHITRAKAMBIR': 'CHITRA KAMBLE', 'SNEHAHALDARKAR': 'SNEHA HALDANKAR', 'SNEHAHALDAKAR': 'SNEHA HALDANKAR', 'HALDARKAR': 'SNEHA HALDANKAR', 'JAYARAMANR': 'JAYARAMAN', 'RJAYARAMAN': 'JAYARAMAN', 'RAJASHEKHARU': 'RAJASHEKAR U', 'RAJSHEKARU': 'RAJASHEKAR U', 'RAJASHEKAR': 'RAJASHEKAR U', 'RAJASHEKHAR': 'RAJASHEKAR U', 'RAJSHEKAR': 'RAJASHEKAR U', 'RAJSHEKHAR': 'RAJASHEKAR U', 'RAJASHEKHARV': 'RAJASHEKAR U', 'NISHANTHSINGH': 'NISHANTH SINGH', 'NISHNTHSINGH': 'NISHANTH SINGH', 'NISHANTH': 'NISHANTH SINGH', 'ARCHANAMANIKUE': 'ARCHANA MANIKERE', 'ARCHANAMANIKUR': 'ARCHANA MANIKERE', 'ARCHANAMARIKERE': 'ARCHANA MANIKERE', 'RAJPRIYAPANDIAN': 'RAJ PRIYA PANDIAN', 'RAJPRIYA': 'RAJ PRIYA PANDIAN', 'UDAYKIRAN': 'UDAY KIRAN', 'UDAYAKIRAN': 'UDAY KIRAN', 'UDHAYKIRAN': 'UDAY KIRAN', 'UADYAKIRAN': 'UDAY KIRAN', 'UDAYKIRAND': 'UDAY KIRAN', 'UDAYAKIRAND': 'UDAY KIRAN', 'TEJANISHUKLA': 'TEJASVI SHUKLA', 'TEJASISHUKLA': 'TEJASVI SHUKLA', 'TEJASSHUKLA': 'TEJASVI SHUKLA', 'TEJASWISHUKLA': 'TEJASVI SHUKLA', 'TEJASVISUKLA': 'TEJASVI SHUKLA', 'TEJASISURKCA': 'TEJASVI SHUKLA', 'VIDYALAKSHMIRBHAT': 'VIDYA LAKSHMI R BHAT', 'VIDHYALAKSHMIRBHAT': 'VIDYA LAKSHMI R BHAT', 'MADUSUDHAN': 'MADHUSUDHAN RAO', 'MADUSUDAN': 'MADHUSUDHAN RAO', 'MADUSUDANRAO': 'MADHUSUDHAN RAO', 'MADHUSUDHAN': 'MADHUSUDHAN RAO', 'MADHUSUDAN': 'MADHUSUDHAN RAO', 'MADHUSUDANRAO': 'MADHUSUDHAN RAO', 'MOHDABDAS': 'MOHD AQDAS', 'MOHDADDAS': 'MOHD AQDAS', 'MOHDABDOS': 'MOHD AQDAS'}
+_EMB_ALIASES = {'SINDHUJA': 'SINDHUJA N S', 'SINDHIYA': 'SINDHUJA N S', 'SINDHIYANS': 'SINDHUJA N S', 'SIADHUDA': 'SINDHUJA N S', 'DRNSSINDHUJA': 'SINDHUJA N S', 'SINOHUJANS': 'SINDHUJA N S', 'SINDHUJANS': 'SINDHUJA N S', 'CHITRAKAMBIR': 'CHITRA KAMBLE', 'SNEHAHALDARKAR': 'SNEHA HALDANKAR', 'SNEHAHALDAKAR': 'SNEHA HALDANKAR', 'HALDARKAR': 'SNEHA HALDANKAR', 'JAYARAMANR': 'JAYARAMAN', 'RJAYARAMAN': 'JAYARAMAN', 'RAJASHEKHARU': 'RAJASHEKAR U', 'RAJSHEKARU': 'RAJASHEKAR U', 'RAJASHEKAR': 'RAJASHEKAR U', 'RAJASHEKHAR': 'RAJASHEKAR U', 'RAJSHEKAR': 'RAJASHEKAR U', 'RAJSHEKHAR': 'RAJASHEKAR U', 'RAJASHEKHARV': 'RAJASHEKAR U', 'NISHANTHSINGH': 'NISHANTH SINGH', 'NISHNTHSINGH': 'NISHANTH SINGH', 'NISHANTH': 'NISHANTH SINGH', 'ARCHANAMANIKUE': 'ARCHANA MANIKERE', 'ARCHANAMANIKUR': 'ARCHANA MANIKERE', 'ARCHANAMARIKERE': 'ARCHANA MANIKERE', 'ARCHANA': 'ARCHANA MANIKERE', 'RAJPRIYAPANDIAN': 'RAJ PRIYA PANDIAN', 'RAJPRIYA': 'RAJ PRIYA PANDIAN', 'UDAYKIRAN': 'UDAY KIRAN', 'UDAYAKIRAN': 'UDAY KIRAN', 'UDHAYKIRAN': 'UDAY KIRAN', 'UADYAKIRAN': 'UDAY KIRAN', 'UDAYKIRAND': 'UDAY KIRAN', 'UDAYAKIRAND': 'UDAY KIRAN', 'TEJANISHUKLA': 'TEJASVI SHUKLA', 'TEJASISHUKLA': 'TEJASVI SHUKLA', 'TEJASSHUKLA': 'TEJASVI SHUKLA', 'TEJASWISHUKLA': 'TEJASVI SHUKLA', 'TEJASVISUKLA': 'TEJASVI SHUKLA', 'TEJASISURKCA': 'TEJASVI SHUKLA', 'VIDYALAKSHMIRBHAT': 'VIDYA LAKSHMI R BHAT', 'VIDHYALAKSHMIRBHAT': 'VIDYA LAKSHMI R BHAT', 'MADUSUDHAN': 'MADHUSUDHAN RAO', 'MADUSUDAN': 'MADHUSUDHAN RAO', 'MADUSUDANRAO': 'MADHUSUDHAN RAO', 'MADHUSUDHAN': 'MADHUSUDHAN RAO', 'MADHUSUDAN': 'MADHUSUDHAN RAO', 'MADHUSUDANRAO': 'MADHUSUDHAN RAO', 'MOHDABDAS': 'MOHD AQDAS', 'MOHDADDAS': 'MOHD AQDAS', 'MOHDABDOS': 'MOHD AQDAS',
+              'ARAJESHKUMAR': 'RAJESH KUMAR', 'RAJESHKUMARR': 'RAJESH KUMAR', 'RAJESHKUMARA': 'RAJESH KUMAR', 'RAJESH': 'RAJESH KUMAR', 'RAPISHKUMAR': 'RAJESH KUMAR',
+              'ARCHANAMANIKERERAJESHKUMAR': 'ARCHANA MANIKERE & RAJESH KUMAR', 'RAJESHKUMARARCHANAMANIKERE': 'ARCHANA MANIKERE & RAJESH KUMAR',
+              'ARCHANAMANIKERERAPISHKUMAR': 'ARCHANA MANIKERE & RAJESH KUMAR', 'RAPISHKUMARARCHANAMANIKERE': 'ARCHANA MANIKERE & RAJESH KUMAR'}
 _MONTHS = {m: i + 1 for i, m in enumerate(["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"])}
 _sheet_cache: dict = {"at": 0.0, "rows": []}
 
@@ -3231,6 +3273,58 @@ def _emb_display(raw) -> str:
     """The embryologist's real name for display: a known misspelling is replaced by the correct name, anything else is kept."""
     raw = str(raw or "").strip()
     return _EMB_ALIASES.get(_norm_name(raw), raw)
+
+# Same spelling-variant collapse as rrPlatform() in frontend/app.js (keep the two in step), so the
+# "All sequencers" filter and every row's own value agree instead of listing "Genolab M" / "GENOLAB-M" /
+# "genolab m" as three different machines.
+def _canon_sequencer(raw) -> str:
+    k = _norm_name(raw)
+    if not k:
+        return ""
+    if "GENOLAB" in k:
+        return "Genolab M"
+    if "FASTA" in k:
+        return "FastaSeq"
+    if "SURF" in k:
+        return "SurfSeq"
+    if k in ("S5", "IONS5") or k.startswith("S5"):
+        return "ION S5"
+    return str(raw).strip()
+
+def _item_branch(r: dict) -> str:
+    """This row's branch, resolved through the master client directory (same lookup _client_sees
+    uses) so a multi-branch client - whose login has no single client_branch, so it sees every
+    branch's rows - can filter/group its embryo list by branch under one canonical name, rather
+    than whatever spelling of the location happened to be typed on this particular row."""
+    res = resolve_client(_field(r, "center name", "client"), _field(r, "hospital clinic name"), _field(r, "location"))
+    branch = (res or {}).get("branch") or {}
+    return branch.get("branch") or _field(r, "location", "region")
+
+# Same test-name spelling groups as TEST_CANONICAL in frontend/app.js (keep the two in step), so a
+# client's "All tests" filter doesn't list "PGTA" and "PGT-A" as two different tests.
+_TEST_CANONICAL = [
+    ("PGT-A", ["PGT-A", "PGTA", "PGT_A"]),
+    ("PGT-SR", ["PGT-SR", "PGT SR", "PGTSR", "PGT-A/PGT-SR", "PGT-SR analysis only"]),
+    ("PGT-M", ["PGT-M", "PGT M", "PGTM", "PGT-M only", "PGTM first", "PGT-M first"]),
+    ("Embryo Sure", ["Embryo Sure", "Embryosure", "PGT-A plus", "PGT A plus", "PGT/Embryosure", "PGT-A/Embryosure", "PGT-A+Embryo sure"]),
+    ("PGT-HLA-C Typing", ["PGT-HLA-C typing", "PGT HLA C typing"]),
+    ("Express Molecular Karyotyping by NGS", ["Express molecular karyotyping by NGS", "Express molecular typing by NGS", "Express moleculr karyotyping NGS", "Express molecular karyotyping NGS", "Express molecular karyotyping", "NGS karyotyping", "AF", "AF-NGS", "CVS", "POC"]),
+    ("NIPGS", ["NIPGS", "NIPGT"]),
+    ("PGT-M/Embryo Sure", ["PGT-M/Embryosure", "Embryosure/PGT-M", "PGT-M+Embryosure"]),
+    ("Embryo Sure/HLA-C Typing", ["Embryosure/HLA-C typing", "Embryosure+HLA-C", "Embryosure+HLC-C", "Embryosure HLA C typing"]),
+    ("PGT-A/M/HLA-C Typing", ["PGT-A/M/HLA-C typing", "PGT-A+M+HLA", "PGT-A+M+HLA-C", "PGT-A+M+HLA C typing", "PGT-A HLA C typing",
+                              "PGT-A+HLA C", "PGT-A+HLA C typing", "PGT-A/HLA-C typing", "PGTA HLA C",
+                              "PGT-A+HLA", "PGT-A + HLA Typing", "PGT-A+HLA Typing"]),
+    ("PGT-A+M", ["PGT-A+M", "PGT-M+A", "PGTA+M", "PGT-A/M"]),
+    ("Embryology Validation", ["Embryology validation", "Embryo validation", "Validation", "Validaton"]),
+    ("Test Pending", ["Test pending", "TP", "T.P", "TET", "N/A", "NA"]),
+]
+_TEST_CANON_BY_KEY = {_norm_name(v): name for name, variants in _TEST_CANONICAL for v in [name, *variants]}
+
+
+def _canon_test(raw) -> str:
+    t = str(raw or "").strip()
+    return _TEST_CANON_BY_KEY.get(_norm_name(t), t) if t else ""
 
 def _sheet_rows(db: Session) -> list:
     # Sheet sync is off in production now; the "sheet" data lives in IT's live PGS table instead.
@@ -3293,9 +3387,33 @@ def _embryo_result(r: dict, label: str, gate: dict | None = None) -> str:
         return "Euploid"
     return "No result"
 
+def _embryo_karyotype(r: dict, label: str) -> str:
+    """The raw Karyotype MWF text for one embryo on a row, mirroring _embryo_result's
+    per-tag lookup - used by the client's Monthly Trends card for mosaic sub-classification."""
+    tag = "".join(ch for ch in label.upper() if ch.isalnum())
+    embryo_results = r.get("_embryoResults")
+    d = (embryo_results or {}).get(tag)
+    if not d:
+        d = r if embryo_results is None else {}
+    return str(d.get("karyotype") or d.get("karyotype mwf") or "").strip()
+
 def _month_of(tab: str) -> str:
     m = re.match(r"^\s*([A-Za-z]{3})[A-Za-z]*\s+(\d{4})", str(tab or ""))
     return f"{m.group(2)}-{_MONTHS[m.group(1).upper()]:02d}" if m and m.group(1).upper() in _MONTHS else ""
+
+def _month_from_date(s) -> str:
+    """'DD-MM-YYYY' / 'DD/MM/YYYY' / 'YYYY-MM-DD...' -> 'YYYY-MM'. Used as the month tag instead of
+    _month_of(_importSource): that read the old Google-Sheet tab name, which IT's live PGS rows
+    (the sheet sync is off) never carry, so it always returned "" and left every new follow-up
+    record's month blank."""
+    s = str(s or "").strip()
+    m = re.match(r"^(\d{4})-(\d{1,2})-\d{1,2}", s)
+    if m:
+        return f"{m.group(1)}-{int(m.group(2)):02d}"
+    m = re.match(r"^\d{1,2}[-/.](\d{1,2})[-/.](\d{4})$", s)
+    if m:
+        return f"{m.group(2)}-{int(m.group(1)):02d}"
+    return ""
 
 def _sync_sheet_followups(db: Session, emb_name: str = "", client_name: str = "", loose: bool = False, client_user=None, match_all: bool = False):
     """Make sure every patient listed under this embryologist in the sample sheet has a follow-up record.
@@ -3350,7 +3468,7 @@ def _sync_sheet_followups(db: Session, emb_name: str = "", client_name: str = ""
         r = c["r"]
         db.add(Followup(case_key=c["key"][:120], source="sheet", patient=c["patient"][:255], clinic=_field(r, "center name", "hospital clinic name", "client")[:255],
                         region=_field(r, "location", "region")[:120], embryologist=_emb_display(_field(r, "embryologist name", "embryologist") or emb_name)[:120], test=_field(r, "test name", "test")[:255],
-                        month=_month_of(r.get("_importSource")), embryos=[{"label": k, "result": v} for k, v in c["embryos"].items()], consent="Yes",
+                        month=_field(r, "month") or _month_of(r.get("_importSource")) or _month_from_date(_field(r, "date sample received", "date of biopsy")), embryos=[{"label": k, "result": v} for k, v in c["embryos"].items()], consent="Yes",
                         due_date=due, updated_by="Sheet"))
         added += 1
     if added:
@@ -3401,10 +3519,16 @@ def _embryo_stage(r: dict) -> int:
     """0 not received, 1 received, 2 WGA done, 3 sequenced, 4 report sent. Same rules as the stepper on the lab side."""
     has = lambda *n: bool(_field(r, *n))
     tests = re.sub(r"[^A-Z+]", "", str(_field(r, "test name", "test")).upper())
-    src = str(r.get("_importSource") or "")
-    done_on_seq = has("seq date") and (bool(_SEQ_ONLY_TESTS.search(tests)) or bool(re.search(r"mare?cs|not\s*reporting", src, re.I)))
+    # _importSource (the old Google-Sheet tab name) never carries "MaReCs"/"Not Reporting" from IT's
+    # live rows - that status now lives in the "Report status" column itself.
+    status = _field(r, "report status").upper()
+    done_on_seq = has("seq date") and (bool(_SEQ_ONLY_TESTS.search(tests)) or "MARECS" in status or "NOT REPORTING" in status)
     done_on_wga = has("wga done on") and bool(_WGA_ONLY_TESTS.search(tests))
-    if has("date sample received") and has("wga done on") and ((has("seq date") and has("attune upload") and has("ngs report")) or done_on_seq or done_on_wga):
+    # "Attune upload" used to be required too, but IT's live rows rarely carry it (a legacy
+    # sheet-only column); the frontend's own progressStage() never required it either, so this
+    # now matches that - a report counts as sent once it has a sequencing date and an NGS report
+    # date, without needing attune upload too.
+    if has("date sample received") and has("wga done on") and ((has("seq date") and has("ngs report")) or done_on_seq or done_on_wga):
         return 4
     if has("date sample received") and has("wga done on") and (has("seq date") or done_on_seq or done_on_wga):
         return 3
@@ -3444,7 +3568,9 @@ def my_embryos(request: Request, db: Session = Depends(get_db)):
                                            if (u and u.client_name) else want_client in _norm_name(_field(r, "center name", "hospital clinic name", "client")))
         if not (by_name or by_client):
             continue
-        if re.search(r"not\s*reporting", str(r.get("_importSource") or ""), re.I):
+        # Cancelled sample: report_status is "Not Reporting" now (it used to be a separate sheet
+        # tab, which _importSource named - IT's live rows carry none, so that check always missed).
+        if "NOT REPORTING" in _field(r, "report status").upper():
             continue
         patient = _field(r, "patient name", "patient")
         labels = _embryo_labels(_field(r, "embryo name", "embryo id", "embryo"))
@@ -3459,15 +3585,18 @@ def my_embryos(request: Request, db: Session = Depends(get_db)):
         if str(r.get("transferred") or "").strip().upper() == "YES" or _field(r, "transferred on"):
             tr_on, tr_dept = _field(r, "transferred on"), _field(r, "transferred department")
         case_id = _field(r, "case id") or _field(r, "sample id", "sample no")
+        branch = _item_branch(r)
         for lab in labels:
             items.append({"patient": patient, "embryo": lab, "result": _embryo_result(r, lab, gate),
-                          "sampleId": _field(r, "sample id", "sample no"), "caseId": case_id, "test": _field(r, "test name", "test"),
-                          "clinic": _field(r, "center name", "hospital clinic name", "client"), "sequencer": _field(r, "seq platform") if stage >= 3 else "",
-                          "stage": stage, "status": _STAGE_TEXT[stage], "biopsy": _field(r, "date of biopsy"), "received": _field(r, "date sample received"),
-                          "trfReceived": _field(r, "date trf received"), "wga": _field(r, "wga done on") if stage >= 2 else "",
-                          "sequenced": _field(r, "seq date") if stage >= 3 else "", "reported": _field(r, "ngs report") if stage >= 4 else "",
+                          "karyotype": _embryo_karyotype(r, lab),
+                          "embryologist": _emb_display(_field(r, "embryologist name", "embryologist")),
+                          "sampleId": _field(r, "sample id", "sample no"), "caseId": case_id, "test": _canon_test(_field(r, "test name", "test")),
+                          "clinic": _field(r, "center name", "hospital clinic name", "client"), "branch": branch, "sequencer": _canon_sequencer(_field(r, "seq platform")) if stage >= 3 else "",
+                          "stage": stage, "status": _STAGE_TEXT[stage], "biopsy": _norm_date_text(_field(r, "date of biopsy")), "received": _norm_date_text(_field(r, "date sample received")),
+                          "trfReceived": _norm_date_text(_field(r, "date trf received")), "wga": _norm_date_text(_field(r, "wga done on")) if stage >= 2 else "",
+                          "sequenced": _norm_date_text(_field(r, "seq date")) if stage >= 3 else "", "reported": _norm_date_text(_field(r, "ngs report")) if stage >= 4 else "",
                           "kit": _wga_kit_text(r, lab), "box": (sb[:sm.start()] if sm else sb).strip(" -"), "stored": sm.group(0) if sm else "",
-                          "sampleBox": _field(r, "box number"), "transferredOn": tr_on, "transferredTo": tr_dept})
+                          "sampleBox": _field(r, "box number"), "transferredOn": _norm_date_text(tr_on), "transferredTo": tr_dept})
     items.sort(key=lambda i: (i["stage"] >= 4, i["stage"], i["patient"].upper(), i["embryo"]))
     return {"items": items}
 
@@ -3802,7 +3931,13 @@ EMBRYOLOGIST_ALIASES = {
     "RAJASHEKHARV": "RAJASHEKAR U",
     "NISHANTHSINGH": "NISHANTH SINGH", "NISHNTHSINGH": "NISHANTH SINGH", "NISHANTH": "NISHANTH SINGH",
     "ARCHANAMANIKUE": "ARCHANA MANIKERE", "ARCHANAMANIKUR": "ARCHANA MANIKERE",
-    "ARCHANAMARIKERE": "ARCHANA MANIKERE",
+    "ARCHANAMARIKERE": "ARCHANA MANIKERE", "ARCHANA": "ARCHANA MANIKERE",
+    "ARAJESHKUMAR": "RAJESH KUMAR", "RAJESHKUMARR": "RAJESH KUMAR", "RAJESHKUMARA": "RAJESH KUMAR",
+    "RAJESH": "RAJESH KUMAR", "RAPISHKUMAR": "RAJESH KUMAR",
+    "ARCHANAMANIKERERAJESHKUMAR": "ARCHANA MANIKERE & RAJESH KUMAR",
+    "RAJESHKUMARARCHANAMANIKERE": "ARCHANA MANIKERE & RAJESH KUMAR",
+    "ARCHANAMANIKERERAPISHKUMAR": "ARCHANA MANIKERE & RAJESH KUMAR",
+    "RAPISHKUMARARCHANAMANIKERE": "ARCHANA MANIKERE & RAJESH KUMAR",
     "RAJPRIYAPANDIAN": "RAJ PRIYA PANDIAN", "RAJPRIYA": "RAJ PRIYA PANDIAN",
     "UDAYKIRAN": "UDAY KIRAN", "UDAYAKIRAN": "UDAY KIRAN", "UDHAYKIRAN": "UDAY KIRAN",
     "UADYAKIRAN": "UDAY KIRAN", "UDAYKIRAND": "UDAY KIRAN", "UDAYAKIRAND": "UDAY KIRAN",
