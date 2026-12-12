@@ -517,7 +517,9 @@ SHEET_FED_KEYS = {"embryomatrix-imported-cases", "embryomatrix-sequencing-runs",
 _it_batch_cache: dict = {}   # "wga"|"seq" -> {"data": list, "at": float}
 _it_pgs_cache:   dict = {}   # "pgs"      -> {"data": list, "at": float}
 _IT_BATCH_TTL = 30            # 30 seconds - short enough that a batch just pushed to IT shows up quickly
-_IT_PGS_TTL = 300              # 5 minutes - Embryo Registry's 15k+ rows; short TTLs make it slow to load
+_IT_PGS_TTL = 60               # 1 minute (was 5 - too slow to reflect new/changed samples); still
+                                # cached rather than 0, since the Embryo Registry's 15k+ rows make
+                                # every uncached load slow - "Refresh now" already bypasses this.
 
 def _iso_to_dmy(dt: str) -> str:
     """'2027-12-20T18:30:00.000Z' or '2027-12-20' → '20.12.2027' (batch-sheet date format)."""
@@ -1667,6 +1669,112 @@ def retry_new_sample_it_push(sample_id: str, request: Request):
     names = [e["values"].get("embryo", "").strip() for e in entries if e["values"].get("embryo", "").strip()]
     by = entries[0].get("addedBy") or "Unknown"
     return {"results": _push_new_sample_to_it(values, names, by)}
+
+def _it_sample_embryo_keys() -> set:
+    """(clean sample id, clean embryo tag) for every row IT's live PGS table currently has."""
+    if not integration_client.configured():
+        return set()
+    resp = integration_client.get_nipgs_sample_data()
+    rows = (resp or {}).get("dataresponse") or []
+    return {(_clean_id(r.get("sample_id")), _clean_id(r.get("embryo_tag") or r.get("embryo_name")))
+            for r in rows if r.get("sample_id")}
+
+@app.get("/api/new-samples/not-in-it")
+def new_samples_not_in_it(request: Request):
+    """Every locally-added sample whose embryo row isn't actually in IT's PGS table - the "already
+    added" dedup in new_samples.add() only checks this app's own local record (new_samples.json),
+    never IT, so a push that failed in the background (silently, before logging was fixed - see
+    2026-12-12) leaves a sample stuck here forever: it blocks a repeat Add Sample, but never reaches
+    the registry. Gated like Approve results - this reads IT's whole live table, and feeds the
+    retry/clear actions below that can push to or edit IT's data."""
+    user = request.state.user or {}
+    if settings.builtin_login and user.get("role") not in RESULT_APPROVE_ROLES:
+        raise HTTPException(403, "Only an admin, senior executive or team lead can see this")
+    if not integration_client.configured():
+        raise HTTPException(502, "IT integration is not configured")
+    it_keys = _it_sample_embryo_keys()
+    groups: dict[str, dict] = {}
+    for e in new_samples._load():
+        v = e.get("values") or {}
+        sid = str(v.get("sampleId") or "").strip()
+        tag = str(v.get("embryo") or "").strip()
+        if not sid or (_clean_id(sid), _clean_id(tag)) in it_keys:
+            continue
+        g = groups.setdefault(sid, {"sampleId": sid, "patient": v.get("patient") or "", "test": v.get("test") or "",
+                                     "addedBy": e.get("addedBy") or "", "addedAt": e.get("addedAt") or "", "embryos": []})
+        g["embryos"].append(tag)
+        g["addedAt"] = min(g["addedAt"], e.get("addedAt") or "")
+    out = sorted(groups.values(), key=lambda g: g["addedAt"])
+    return {"items": out, "count": len(out), "embryoCount": sum(len(g["embryos"]) for g in out)}
+
+@app.post("/api/new-samples/not-in-it/retry")
+def retry_new_samples_not_in_it(payload: dict, request: Request):
+    """Push the given samples' locally-recorded, still-missing-from-IT embryo rows to IT in one
+    insert_bulk_pgs_nipgs_sample_data call - the same path _push_new_samples_bulk_to_it uses for a
+    fresh Add samples (bulk) batch. Re-checks against IT right before sending, so a row that reached
+    IT by some other means since the list was fetched is skipped rather than duplicated."""
+    user = request.state.user or {}
+    if settings.builtin_login and user.get("role") not in RESULT_APPROVE_ROLES:
+        raise HTTPException(403, "Only an admin, senior executive or team lead can do this")
+    if not integration_client.configured():
+        raise HTTPException(502, "IT integration is not configured")
+    sample_ids = {_clean_id(s) for s in (payload.get("sampleIds") or []) if str(s).strip()}
+    if not sample_ids:
+        raise HTTPException(400, "sampleIds is required")
+    it_keys = _it_sample_embryo_keys()
+    by_sid: dict[str, list] = {}
+    for e in new_samples._load():
+        v = e.get("values") or {}
+        sid = str(v.get("sampleId") or "").strip()
+        if _clean_id(sid) not in sample_ids:
+            continue
+        tag = str(v.get("embryo") or "").strip()
+        if (_clean_id(sid), _clean_id(tag)) in it_keys:
+            continue
+        by_sid.setdefault(sid, []).append(e)
+    if not by_sid:
+        return {"pushed": 0, "rows": 0, "message": "Nothing to push - every matching row is already in IT"}
+    rows = []
+    for entries in by_sid.values():
+        values = {k: v for k, v in entries[0]["values"].items() if k != "embryo"}
+        names = [e["values"].get("embryo", "").strip() for e in entries if e["values"].get("embryo", "").strip()]
+        by = entries[0].get("addedBy") or "Unknown"
+        rows.extend(_new_sample_it_rows(values, names, by, for_bulk=True))
+    log = logging.getLogger(__name__)
+    try:
+        resp = integration_client.insert_bulk_pgs_nipgs_sample_data(rows)
+        log.info("IT reconciliation push for %d row(s) across %d sample(s): %s", len(rows), len(by_sid), json.dumps(resp))
+    except Exception as exc:
+        log.exception("IT reconciliation push failed for %d row(s)", len(rows))
+        raise HTTPException(502, f"IT push failed: {exc}")
+    return {"pushed": len(by_sid), "rows": len(rows), "response": resp}
+
+@app.post("/api/new-samples/not-in-it/clear")
+def clear_new_samples_not_in_it(payload: dict, request: Request):
+    """Drop the given samples' locally-recorded rows that are still missing from IT, so a staff
+    member can re-attempt them (e.g. via Add samples (bulk)) without the "already added" dedup
+    blocking it. Never clears a row that has since actually reached IT, so dedup still protects
+    against a real duplicate there."""
+    user = request.state.user or {}
+    if settings.builtin_login and user.get("role") not in RESULT_APPROVE_ROLES:
+        raise HTTPException(403, "Only an admin, senior executive or team lead can do this")
+    sample_ids = {_clean_id(s) for s in (payload.get("sampleIds") or []) if str(s).strip()}
+    if not sample_ids:
+        raise HTTPException(400, "sampleIds is required")
+    it_keys = _it_sample_embryo_keys()
+    with new_samples._file_lock:
+        items = new_samples._load()
+        kept, removed = [], 0
+        for e in items:
+            v = e.get("values") or {}
+            sid = str(v.get("sampleId") or "").strip()
+            tag = str(v.get("embryo") or "").strip()
+            if _clean_id(sid) in sample_ids and (_clean_id(sid), _clean_id(tag)) not in it_keys:
+                removed += 1
+                continue
+            kept.append(e)
+        new_samples._save(kept)
+    return {"removed": removed}
 
 
 @app.post("/api/new-samples/bulk")
